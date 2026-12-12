@@ -152,8 +152,10 @@ struct VAEEncoderBlock {
 };
 
 struct AudioVAEWeights {
-    struct ggml_context * ctx = nullptr;
-    ggml_backend_buffer_t buffer = nullptr;
+    struct ggml_context * enc_ctx = nullptr;
+    ggml_backend_buffer_t enc_buffer = nullptr;
+    struct ggml_context * dec_ctx = nullptr;
+    ggml_backend_buffer_t dec_buffer = nullptr;
 
     // Encoder
     bool encoder_loaded = false;
@@ -244,13 +246,13 @@ public:
     bool load_from_json(std::string_view tokenizer_json, std::string_view tokenizer_config_json, std::string & err);
     std::vector<int32_t> encode(const std::string & text) const;
     bool is_loaded() const { return loaded_; }
-    int32_t vocab_size() const { return static_cast<int32_t>(id_to_token_.size()); }
+    int32_t vocab_size() const { return vocab_size_; }
 
 private:
     struct Impl;
     std::shared_ptr<Impl> impl_;
     bool loaded_ = false;
-    std::vector<std::string> id_to_token_;
+    int32_t vocab_size_ = 0;
 };
 
 // AudioVAE V2 runtime (implemented in voxcpm2_audiovae.cpp)
@@ -264,6 +266,9 @@ public:
                                 AudioVAEWeights && weights,
                                 ggml_backend_t backend,
                                 std::string & err);
+    bool is_encoder_loaded() const { return weights_.encoder_loaded; }
+    bool ensure_encoder_loaded(const std::string & gguf_path, ggml_backend_t backend, std::string & err);
+    void unload_encoder_weights();
     void reset_stream_state();
 
     // Encode 16 kHz mono PCM to [n_patches * 4 * 64] latents (row-major [patch, p, d])
@@ -360,7 +365,15 @@ bool load_voxcpm2_gguf(const std::string & path,
                        AudioVAEWeights & out_vae_weights,
                        std::string & err);
 
+bool load_voxcpm2_audiovae_encoder(const std::string & path,
+                                   const VoxCPM2AudioVAEConfig & vcfg,
+                                   ggml_backend_t backend,
+                                   AudioVAEWeights & out_vae_weights,
+                                   std::string & err);
+
 void free_voxcpm2_model_weights(VoxCPM2ModelWeights & w);
+void free_audiovae_encoder_weights(AudioVAEWeights & w);
+void free_audiovae_decoder_weights(AudioVAEWeights & w);
 void free_audiovae_weights(AudioVAEWeights & w);
 
 // Audio I/O & Resampling & Voice Profile I/O (implemented in voxcpm2_audio_io.cpp)

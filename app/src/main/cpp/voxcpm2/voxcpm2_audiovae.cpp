@@ -735,8 +735,6 @@ struct AudioVAEV2Engine::State {
     CachedDecoderGraph offline_graph;
     CachedDecoderGraph stream_graph;
 
-    // Encoder GEMM allocator
-    ggml_gallocr_t enc_galloc = nullptr;
     ggml_backend_t backend = nullptr;
 
     void allocate_state_buffers(const AudioVAEWeights & w) {
@@ -954,10 +952,6 @@ void AudioVAEV2Engine::reset() {
     if (state_) {
         state_->offline_graph.free_all();
         state_->stream_graph.free_all();
-        if (state_->enc_galloc) {
-            ggml_gallocr_free(state_->enc_galloc);
-            state_->enc_galloc = nullptr;
-        }
         state_.reset();
     }
     free_audiovae_weights(weights_);
@@ -968,21 +962,38 @@ bool AudioVAEV2Engine::init_weights_and_state(
     AudioVAEWeights && weights,
     ggml_backend_t backend,
     std::string & err) {
+    (void) err;
     reset();
     cfg_ = cfg;
     weights_ = std::move(weights);
     state_ = std::make_unique<State>();
     state_->backend = backend;
-    state_->enc_galloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
-    if (!state_->enc_galloc) {
-        err = "Failed to initialize AudioVAE encoder allocator";
-        reset();
-        return false;
-    }
     if (weights_.decoder_loaded) {
         state_->allocate_state_buffers(weights_);
     }
     return true;
+}
+
+bool AudioVAEV2Engine::ensure_encoder_loaded(
+    const std::string & gguf_path,
+    ggml_backend_t backend,
+    std::string & err) {
+    if (weights_.encoder_loaded) {
+        return true;
+    }
+    if (!state_) {
+        err = "AudioVAE state not initialized";
+        return false;
+    }
+    if (gguf_path.empty()) {
+        err = "Model path unavailable for lazy AudioVAE encoder load";
+        return false;
+    }
+    return load_voxcpm2_audiovae_encoder(gguf_path, cfg_, backend, weights_, err);
+}
+
+void AudioVAEV2Engine::unload_encoder_weights() {
+    free_audiovae_encoder_weights(weights_);
 }
 
 void AudioVAEV2Engine::reset_stream_state() {
@@ -1014,6 +1025,7 @@ bool AudioVAEV2Engine::decode_patches(
     const int32_t samples_per_frame = cfg_.decode_chunk_size; // 1920
 
     state_->backend = backend;
+    state_->stream_graph.free_all();
     if (!state_->ensure_decoder_graph(state_->offline_graph, kOfflineTileFrames, weights_, err)) {
         return false;
     }
@@ -1071,6 +1083,7 @@ bool AudioVAEV2Engine::decode_single_patch(
         return false;
     }
     state_->backend = backend;
+    state_->offline_graph.free_all();
     if (!state_->ensure_decoder_graph(state_->stream_graph, kStreamTileFrames, weights_, err)) {
         return false;
     }
@@ -1198,59 +1211,74 @@ bool AudioVAEV2Engine::encode(
     const snake_ct_fn_t snake_fn = select_snake_fn();
     const dw_conv_ct_fn_t dw_fn = select_dw_conv_fn();
 
+    ggml_gallocr_t enc_galloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(state_->backend));
+    if (!enc_galloc) {
+        err = "Failed to initialize temporary AudioVAE encoder allocator";
+        return false;
+    }
+    struct GallocrGuard {
+        ggml_gallocr_t & g;
+        ~GallocrGuard() {
+            if (g) {
+                ggml_gallocr_free(g);
+                g = nullptr;
+            }
+        }
+    } galloc_guard{enc_galloc};
+
     int32_t T = padded_len;
-    std::vector<float> next;
+    std::vector<float> tmp_a, tmp_b;
 
     // 0. encoder.block.0 (1 -> 128, k=7)
     if (!run_encoder_conv1d_gemm(
-            weights_.enc_first, cur.data(), T, state_->backend, state_->enc_galloc, next, T, err)) {
+            weights_.enc_first, cur.data(), T, state_->backend, enc_galloc, tmp_a, T, err)) {
         return false;
     }
-    cur.swap(next);
+    cur.swap(tmp_a);
 
-    // 1..4. CausalEncoderBlocks
-    std::vector<float> h1, h2, h3, dw_state;
+    // 1..4. CausalEncoderBlocks (2 ping-pong buffers minimize peak heap)
+    std::vector<float> dw_state;
     for (const auto & blk : weights_.enc_blocks) {
         const int32_t C = blk.input_ch;
         for (const auto & ru : blk.res_units) {
-            h1.resize(cur.size());
-            snake_fn(h1.data(), cur.data(), ru.alpha1.data(), ru.inv_alpha1.data(),
+            tmp_a.resize(cur.size());
+            snake_fn(tmp_a.data(), cur.data(), ru.alpha1.data(), ru.inv_alpha1.data(),
                      nullptr, nullptr, C, T, 0, T);
 
             const int32_t L = 6 * ru.conv1.dilation;
             dw_state.assign(static_cast<size_t>(L) * C, 0.0f);
-            h2.resize(cur.size());
-            dw_fn(h2.data(), h1.data(), ru.conv1.host_dw_weight.data(), ru.conv1.host_bias.data(),
+            tmp_b.resize(cur.size());
+            dw_fn(tmp_b.data(), tmp_a.data(), ru.conv1.host_dw_weight.data(), ru.conv1.host_bias.data(),
                   dw_state.data(), C, T, ru.conv1.dilation, 0, C);
 
-            h3.resize(cur.size());
-            snake_fn(h3.data(), h2.data(), ru.alpha2.data(), ru.inv_alpha2.data(),
+            tmp_a.resize(cur.size());
+            snake_fn(tmp_a.data(), tmp_b.data(), ru.alpha2.data(), ru.inv_alpha2.data(),
                      nullptr, nullptr, C, T, 0, T);
 
             int32_t t_dummy = T;
             if (!run_encoder_conv1d_gemm(
-                    ru.conv2, h3.data(), T, state_->backend, state_->enc_galloc, next, t_dummy, err)) {
+                    ru.conv2, tmp_a.data(), T, state_->backend, enc_galloc, tmp_b, t_dummy, err)) {
                 return false;
             }
             for (size_t i = 0; i < cur.size(); ++i) {
-                cur[i] += next[i];
+                cur[i] += tmp_b[i];
             }
         }
 
-        h1.resize(cur.size());
-        snake_fn(h1.data(), cur.data(), blk.snake_alpha.data(), blk.snake_inv_alpha.data(),
+        tmp_a.resize(cur.size());
+        snake_fn(tmp_a.data(), cur.data(), blk.snake_alpha.data(), blk.snake_inv_alpha.data(),
                  nullptr, nullptr, C, T, 0, T);
 
         if (!run_encoder_conv1d_gemm(
-                blk.downsample, h1.data(), T, state_->backend, state_->enc_galloc, next, T, err)) {
+                blk.downsample, tmp_a.data(), T, state_->backend, enc_galloc, tmp_b, T, err)) {
             return false;
         }
-        cur.swap(next);
+        cur.swap(tmp_b);
     }
 
     // fc_mu (2048 -> 64, k=3)
     if (!run_encoder_conv1d_gemm(
-            weights_.enc_fc_mu, cur.data(), T, state_->backend, state_->enc_galloc, out_patches, T, err)) {
+            weights_.enc_fc_mu, cur.data(), T, state_->backend, enc_galloc, out_patches, T, err)) {
         return false;
     }
 

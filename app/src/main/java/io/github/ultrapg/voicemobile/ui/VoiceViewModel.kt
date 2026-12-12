@@ -279,7 +279,7 @@ class VoiceViewModel(application: Application) : AndroidViewModel(application) {
     fun setModelSizeTier(sizeTier: ModelSizeTier) {
         viewModelScope.launch {
             settingsRepo.update { cur ->
-                val nextPreset = ModelPreset.forSizeAndQuant(sizeTier, cur.preset.quantization)
+                val nextPreset = ModelPreset.forTierSwitch(cur.preset, sizeTier)
                 cur.copy(
                     preset = nextPreset,
                     customStyleModel = "",
@@ -505,7 +505,7 @@ class VoiceViewModel(application: Application) : AndroidViewModel(application) {
             SynthesisService.startOrUpdate(appContext, "Downloading Model", fileName)
             try {
                 downloadManager.downloadModel(fileName) { detail ->
-                    SynthesisService.startOrUpdate(appContext, "Downloading Qwen3-TTS", detail)
+                    SynthesisService.startOrUpdate(appContext, "Downloading Model", detail)
                 }.onSuccess {
                     refreshModelsInventory()
                     postMessage("Downloaded $fileName")
@@ -539,7 +539,7 @@ class VoiceViewModel(application: Application) : AndroidViewModel(application) {
                     }
                     val res = try {
                         downloadManager.downloadModel(name) { detail ->
-                            SynthesisService.startOrUpdate(appContext, "Downloading Qwen3-TTS", detail)
+                            SynthesisService.startOrUpdate(appContext, "Downloading Model", detail)
                         }
                     } finally {
                         downloadJobs.remove(name)

@@ -298,6 +298,19 @@ enum class ModelPreset(
                     (id.equals("voxcpm2-tiny", ignoreCase = true) && it == VOXCPM2_Q3)
             } ?: FAST_06B_Q8
 
+        fun defaultForTier(sizeTier: ModelSizeTier): ModelPreset = when (sizeTier) {
+            ModelSizeTier.VOXCPM2_2B -> VOXCPM2_Q4
+            ModelSizeTier.SIZE_17B -> FULL_17B_Q4
+            ModelSizeTier.SIZE_06B -> FAST_06B_Q8
+        }
+
+        fun forTierSwitch(current: ModelPreset, targetTier: ModelSizeTier): ModelPreset =
+            if (current.engine != targetTier.engine) {
+                defaultForTier(targetTier)
+            } else {
+                forSizeAndQuant(targetTier, current.quantization)
+            }
+
         fun forSizeAndQuant(sizeTier: ModelSizeTier, quant: ModelQuantization): ModelPreset {
             val mappedQuant = when (sizeTier.engine) {
                 ModelEngine.VOXCPM2 -> when (quant) {
@@ -313,11 +326,7 @@ enum class ModelPreset(
                 }
             }
             return entries.firstOrNull { it.sizeTier == sizeTier && it.quantization == mappedQuant }
-                ?: when (sizeTier) {
-                    ModelSizeTier.VOXCPM2_2B -> VOXCPM2_Q4
-                    ModelSizeTier.SIZE_17B -> FULL_17B_Q4
-                    ModelSizeTier.SIZE_06B -> FAST_06B_Q8
-                }
+                ?: defaultForTier(sizeTier)
         }
     }
 }

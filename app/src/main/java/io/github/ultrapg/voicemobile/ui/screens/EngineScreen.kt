@@ -695,9 +695,9 @@ private fun CpuRuntimeCard(
                     Text("Low-Memory Mode", style = MaterialTheme.typography.titleSmall)
                     Text(
                         if (hardwareProfile.recommendLowMem) {
-                            "Recommended for this device's RAM — unloads talker weights before vocoding"
+                            "Recommended for this device's RAM — minimizes peak memory for Qwen3-TTS and VoxCPM2"
                         } else {
-                            "Unload talker GGUF before 12Hz audio decoding to minimize peak RAM"
+                            "Unload Qwen3-TTS talker before vocoding and free VoxCPM2 encoder after cloning"
                         },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant

@@ -617,10 +617,24 @@ bool convert_tensor_bytes_to_f16(enum ggml_type src_type, const void * src, ggml
 
 ggml_backend_buffer_type_t get_cpu_repack_buffer_type(ggml_backend_t backend) {
     if (!backend) return nullptr;
+    const char * low_mem_env = std::getenv("QWEN3_TTS_LOW_MEM");
+    if (low_mem_env && low_mem_env[0] != '\0' && low_mem_env[0] != '0') {
+        return nullptr;
+    }
+#ifdef __ANDROID__
+    // On Android, CPU_REPACK copies quantized weights out of file-backed mmap into
+    // un-evictable anonymous RAM (+1.2 to +2.2 GB for 2B models), triggering lmkd SIGKILL.
+    // Keep file-backed mmap zero-copy unless explicitly enabled.
+    const char * enable_env = std::getenv("VOICECLI_ENABLE_REPACK");
+    if (!enable_env || enable_env[0] == '\0' || enable_env[0] == '0') {
+        return nullptr;
+    }
+#else
     const char * disable_env = std::getenv("VOICECLI_DISABLE_REPACK");
     if (disable_env && disable_env[0] != '\0' && disable_env[0] != '0') {
         return nullptr;
     }
+#endif
     ggml_backend_dev_t dev = ggml_backend_get_device(backend);
     if (!dev || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU) {
         return nullptr;

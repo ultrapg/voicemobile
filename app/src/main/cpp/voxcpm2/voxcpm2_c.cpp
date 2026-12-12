@@ -12,12 +12,24 @@
 #include <sys/stat.h>
 #include <vector>
 
+#ifdef __ANDROID__
+#include <android/log.h>
+#endif
+
 namespace voxcpm2 {
 namespace {
 
 bool env_flag_set(const char * name) {
     const char * e = std::getenv(name);
     return e && e[0] != '\0' && e[0] != '0';
+}
+
+bool should_release_encoder_after_use() {
+#ifdef __ANDROID__
+    return true;
+#else
+    return env_flag_set("QWEN3_TTS_LOW_MEM");
+#endif
 }
 
 void voxcpm2_ggml_log_filtered(ggml_log_level level, const char * text, void * user_data) {
@@ -30,8 +42,15 @@ void voxcpm2_ggml_log_filtered(ggml_log_level level, const char * text, void * u
         return;
     }
     if (text) {
+#ifdef __ANDROID__
+        int prio = ANDROID_LOG_INFO;
+        if (level == GGML_LOG_LEVEL_ERROR) prio = ANDROID_LOG_ERROR;
+        else if (level == GGML_LOG_LEVEL_WARN) prio = ANDROID_LOG_WARN;
+        __android_log_print(prio, "VoiceMobileNative", "%s", text);
+#else
         std::fputs(text, stderr);
         std::fflush(stderr);
+#endif
     }
 }
 
@@ -276,6 +295,25 @@ voxcpm2_result_t run_synthesis_internal(
 
         std::vector<float> shared_pcm16;
         bool shared_loaded = false;
+
+        struct EncoderUnloadGuard {
+            voxcpm2_context * ctx = nullptr;
+            bool active = false;
+            ~EncoderUnloadGuard() {
+                if (active && ctx && !ctx->encoder_only && should_release_encoder_after_use()) {
+                    ctx->audiovae.unload_encoder_weights();
+                }
+            }
+        } enc_guard{ctx, (!ctx->encoder_only && should_release_encoder_after_use())};
+
+        const bool need_enc_for_ref = has_ref && !ref_hit;
+        const bool need_enc_for_prm = has_prm && !prm_hit;
+        if ((need_enc_for_ref || need_enc_for_prm) &&
+            !ctx->audiovae.ensure_encoder_loaded(ctx->model_path, ctx->backend, err)) {
+            ctx->last_error = err;
+            res.error_msg = dup_cstr(err);
+            return res;
+        }
 
         if (has_ref) {
             if (ref_hit) {
@@ -762,6 +800,23 @@ int32_t voxcpm2_extract_profile(
     prof.patch_size = ctx->cfg.patch_size;
     prof.feat_dim = ctx->cfg.feat_dim;
     std::string err;
+
+    struct EncoderUnloadGuard {
+        voxcpm2_context * ctx = nullptr;
+        ~EncoderUnloadGuard() {
+            if (ctx && !ctx->encoder_only && voxcpm2::should_release_encoder_after_use()) {
+                ctx->audiovae.unload_encoder_weights();
+            }
+        }
+    } enc_guard{ctx};
+
+    if ((ref_audio_path && ref_audio_path[0] != '\0') ||
+        (prompt_audio_path && prompt_audio_path[0] != '\0')) {
+        if (!ctx->audiovae.ensure_encoder_loaded(ctx->model_path, ctx->backend, err)) {
+            ctx->last_error = err;
+            return 0;
+        }
+    }
 
     if (ref_audio_path && ref_audio_path[0] != '\0') {
         std::vector<float> pcm16;

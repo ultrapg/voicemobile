@@ -426,17 +426,14 @@ bool VoxCPM2Tokenizer::load_from_json(
         }
     }
 
-    id_to_token_.clear();
-    int32_t max_id = 0;
+    vocab_size_ = 0;
+    int32_t max_id = -1;
     for (const auto & kv : impl->id_to_token) {
         if (kv.first > max_id) max_id = kv.first;
     }
-    id_to_token_.resize(static_cast<size_t>(max_id) + 1);
-    for (const auto & kv : impl->id_to_token) {
-        if (kv.first >= 0) {
-            id_to_token_[static_cast<size_t>(kv.first)] = kv.second;
-        }
-    }
+    vocab_size_ = max_id + 1;
+    // id_to_token is only needed while constructing cjk_split_map; release ~20+ MiB of heap strings.
+    std::unordered_map<int32_t, std::string>().swap(impl->id_to_token);
 
     impl_ = std::move(impl);
     loaded_ = true;

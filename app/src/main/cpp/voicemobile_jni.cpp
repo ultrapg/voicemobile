@@ -778,6 +778,8 @@ Java_io_github_ultrapg_voicemobile_engine_VoiceEngineBridge_nativeVoxCpm2LoadMod
     if (!wrapper || !wrapper->ctx) return JNI_FALSE;
 
     const std::string path = jstring_to_utf8(env, j_gguf_path);
+    JNI_LOGI("voxcpm2 load start: %s (encoder_only=%d)", path.c_str(), encoder_only == JNI_TRUE ? 1 : 0);
+    const int64_t t0 = steady_now_ms();
     const int32_t ok = (encoder_only == JNI_TRUE)
         ? voxcpm2_load_encoder_only(wrapper->ctx, path.c_str())
         : voxcpm2_load_model(wrapper->ctx, path.c_str());
@@ -788,6 +790,7 @@ Java_io_github_ultrapg_voicemobile_engine_VoiceEngineBridge_nativeVoxCpm2LoadMod
         JNI_LOGE("voxcpm2 load failed: %s", wrapper->last_error.c_str());
         return JNI_FALSE;
     }
+    JNI_LOGI("voxcpm2 load ok (%lld ms)", static_cast<long long>(steady_now_ms() - t0));
     wrapper->last_error.clear();
     return JNI_TRUE;
 }
@@ -903,6 +906,9 @@ Java_io_github_ultrapg_voicemobile_engine_VoiceEngineBridge_nativeVoxCpm2Synthes
     }
 
     const bool use_streaming = (streaming == JNI_TRUE && mid_on_chunk != nullptr);
+    JNI_LOGI("voxcpm2 synth start: chars=%zu stream=%d steps=%d cfg=%.2f threads=%d",
+             styled_text.size(), use_streaming ? 1 : 0, (int) diffusion_steps, (float) cfg_scale,
+             qwen3_tts::get_cpu_thread_count());
     voicemobile::StreamingSpeedStretcher stream_stretcher(48000, (float) stream_speed);
 
     VoxCpm2JniCallbackState cb_state;
@@ -998,9 +1004,12 @@ Java_io_github_ultrapg_voicemobile_engine_VoiceEngineBridge_nativeVoxCpm2Synthes
         wrapper->last_error = (result.error_msg && result.error_msg[0] != '\0')
             ? std::string(result.error_msg)
             : (ctx_err ? std::string(ctx_err) : std::string("VoxCPM2 synthesis failed"));
+        JNI_LOGE("voxcpm2 synth failed: %s", wrapper->last_error.c_str());
         voxcpm2_free_result(result);
         return nullptr;
     }
+    JNI_LOGI("voxcpm2 synth ok: patches=%d samples=%d total=%lldms",
+             result.patches_generated, result.audio_len, static_cast<long long>(result.t_total_ms));
 
     wrapper->last_error.clear();
     jfloatArray out_arr = env->NewFloatArray((jsize) result.audio_len);

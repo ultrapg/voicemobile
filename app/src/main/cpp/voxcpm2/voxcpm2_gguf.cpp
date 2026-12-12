@@ -18,8 +18,20 @@ namespace voxcpm2 {
 namespace {
 
 bool fused_weights_enabled() {
+    const char * low_mem = std::getenv("QWEN3_TTS_LOW_MEM");
+    if (low_mem && low_mem[0] != '\0' && low_mem[0] != '0') {
+        return false;
+    }
+#ifdef __ANDROID__
+    // Fused QKV/Gate+Up weights copy 100% of transformer matrices out of file-backed mmap into
+    // anonymous RAM (~1.1-3.4 GB for VoxCPM2 2B), triggering Android lmkd SIGKILL. Keep
+    // unfused zero-copy mmap enabled unless explicitly opted in.
+    const char * enable_v = std::getenv("VOICECLI_ENABLE_FUSED_WEIGHTS");
+    return (enable_v && enable_v[0] != '\0' && enable_v[0] != '0');
+#else
     const char * v = std::getenv("VOICECLI_DISABLE_FUSED_WEIGHTS");
     return !(v && v[0] != '\0' && v[0] != '0');
+#endif
 }
 
 bool vae_force_f32_enabled() {
@@ -127,6 +139,15 @@ struct GgufTensorMeta {
 
 using TensorMetaMap = std::unordered_map<std::string, GgufTensorMeta>;
 
+inline void advise_tensor_dontneed(
+    const qwen3_tts::MappedFile * mapped,
+    size_t data_offset,
+    const GgufTensorMeta & meta) {
+    if (mapped) {
+        mapped->advise_dontneed(data_offset + meta.offset, meta.size);
+    }
+}
+
 bool read_tensor_bytes(
     const GgufTensorMeta & meta,
     size_t data_offset,
@@ -189,6 +210,71 @@ bool read_tensor_as_f32(
     return true;
 }
 
+bool read_tensor_slice_as_f32(
+    const GgufTensorMeta & meta,
+    int64_t elem_offset,
+    int64_t n_elems,
+    size_t data_offset,
+    const qwen3_tts::MappedFile * mapped,
+    FILE * fp,
+    std::vector<float> & dst,
+    std::vector<uint8_t> & raw_scratch,
+    std::string & err) {
+    if (elem_offset < 0 || n_elems < 0 || elem_offset + n_elems > meta.nelements) {
+        err = "Tensor slice out of bounds";
+        return false;
+    }
+    dst.resize(static_cast<size_t>(n_elems));
+    if (n_elems == 0) {
+        return true;
+    }
+    if (ggml_blck_size(meta.type) == 1) {
+        const size_t elem_sz = ggml_type_size(meta.type);
+        const size_t byte_off = static_cast<size_t>(elem_offset) * elem_sz;
+        const size_t byte_len = static_cast<size_t>(n_elems) * elem_sz;
+        if (byte_off + byte_len > meta.size) {
+            err = "Tensor slice byte range exceeds tensor size";
+            return false;
+        }
+        if (mapped && mapped->data()) {
+            if (data_offset + meta.offset + byte_off + byte_len > mapped->size()) {
+                err = "Tensor slice byte range exceeds GGUF size";
+                return false;
+            }
+            const void * ptr = mapped->data() + data_offset + meta.offset + byte_off;
+            if (!qwen3_tts::convert_tensor_bytes_to_f32(meta.type, ptr, dst.data(), n_elems)) {
+                err = "Unsupported tensor slice type conversion to F32";
+                return false;
+            }
+            return true;
+        }
+        if (!fp) {
+            err = "No file handle or mmap for reading GGUF tensor slice";
+            return false;
+        }
+        raw_scratch.resize(byte_len);
+        if (std::fseek(fp, static_cast<long>(data_offset + meta.offset + byte_off), SEEK_SET) != 0 ||
+            std::fread(raw_scratch.data(), 1, byte_len, fp) != byte_len) {
+            err = "fread failed reading GGUF tensor slice";
+            return false;
+        }
+        if (!qwen3_tts::convert_tensor_bytes_to_f32(meta.type, raw_scratch.data(), dst.data(), n_elems)) {
+            err = "Unsupported tensor slice type conversion to F32";
+            return false;
+        }
+        return true;
+    }
+
+    std::vector<float> full;
+    if (!read_tensor_as_f32(meta, data_offset, mapped, fp, full, err)) {
+        return false;
+    }
+    std::memcpy(dst.data(),
+                full.data() + static_cast<size_t>(elem_offset),
+                static_cast<size_t>(n_elems) * sizeof(float));
+    return true;
+}
+
 bool fold_weight_norm(
     const TensorMetaMap & tmap,
     const std::string & prefix,
@@ -200,7 +286,6 @@ bool fold_weight_norm(
     FILE * fp,
     std::vector<float> & out_w,
     std::vector<float> * out_bias,
-    std::vector<GgufTensorMeta> & consumed_metas,
     std::string & err) {
     auto it_g = tmap.find(prefix + ".weight_g");
     auto it_v = tmap.find(prefix + ".weight_v");
@@ -219,8 +304,8 @@ bool fold_weight_norm(
         !read_tensor_as_f32(it_v->second, data_offset, mapped, fp, wv, err)) {
         return false;
     }
-    consumed_metas.push_back(it_g->second);
-    consumed_metas.push_back(it_v->second);
+    advise_tensor_dontneed(mapped, data_offset, it_g->second);
+    advise_tensor_dontneed(mapped, data_offset, it_v->second);
 
     out_w.resize(static_cast<size_t>(expected_v));
     const int64_t inner = static_cast<int64_t>(dim1) * kernel;
@@ -244,11 +329,232 @@ bool fold_weight_norm(
             if (!read_tensor_as_f32(it_b->second, data_offset, mapped, fp, *out_bias, err)) {
                 return false;
             }
-            consumed_metas.push_back(it_b->second);
+            advise_tensor_dontneed(mapped, data_offset, it_b->second);
         } else {
             out_bias->assign(static_cast<size_t>(dim0), 0.0f);
         }
     }
+    return true;
+}
+
+bool stream_fold_conv1d_to_tensor(
+    const TensorMetaMap & tmap,
+    const std::string & prefix,
+    int32_t in_ch,
+    int32_t out_ch,
+    int32_t k,
+    size_t data_offset,
+    const qwen3_tts::MappedFile * mapped,
+    FILE * fp,
+    struct ggml_tensor * dst_tensor,
+    std::vector<float> * out_bias,
+    std::string & err) {
+    auto it_g = tmap.find(prefix + ".weight_g");
+    auto it_v = tmap.find(prefix + ".weight_v");
+    if (it_g == tmap.end() || it_v == tmap.end()) {
+        err = "Missing AudioVAE weight_g/weight_v for " + prefix;
+        return false;
+    }
+    const int64_t inner = static_cast<int64_t>(in_ch) * k;
+    const int64_t expected_v = static_cast<int64_t>(out_ch) * inner;
+    if (it_g->second.nelements != out_ch || it_v->second.nelements != expected_v) {
+        err = "AudioVAE weight shape mismatch at " + prefix;
+        return false;
+    }
+    if (!dst_tensor || dst_tensor->ne[0] != inner || dst_tensor->ne[1] != out_ch) {
+        err = "AudioVAE destination tensor shape mismatch at " + prefix;
+        return false;
+    }
+
+    std::vector<float> wg;
+    if (!read_tensor_as_f32(it_g->second, data_offset, mapped, fp, wg, err)) {
+        return false;
+    }
+    advise_tensor_dontneed(mapped, data_offset, it_g->second);
+
+    if (out_bias) {
+        auto it_b = tmap.find(prefix + ".bias");
+        if (it_b != tmap.end()) {
+            if (!read_tensor_as_f32(it_b->second, data_offset, mapped, fp, *out_bias, err)) {
+                return false;
+            }
+            advise_tensor_dontneed(mapped, data_offset, it_b->second);
+        } else {
+            out_bias->assign(static_cast<size_t>(out_ch), 0.0f);
+        }
+    }
+
+    const bool dst_is_f16 = (dst_tensor->type == GGML_TYPE_F16);
+    const bool dst_is_host =
+        dst_tensor->buffer && ggml_backend_buffer_is_host(dst_tensor->buffer) && dst_tensor->data != nullptr;
+    const size_t row_stride_bytes = static_cast<size_t>(dst_tensor->nb[1]);
+
+    std::vector<float> row_v;
+    std::vector<float> row_gemm(static_cast<size_t>(inner));
+    std::vector<ggml_fp16_t> row_f16(dst_is_f16 && !dst_is_host ? static_cast<size_t>(inner) : 0);
+    std::vector<uint8_t> raw_scratch;
+
+    for (int32_t oc = 0; oc < out_ch; ++oc) {
+        const int64_t elem_off = static_cast<int64_t>(oc) * inner;
+        if (!read_tensor_slice_as_f32(it_v->second, elem_off, inner, data_offset, mapped, fp,
+                                      row_v, raw_scratch, err)) {
+            return false;
+        }
+        double norm_sq = 0.0;
+        for (int64_t j = 0; j < inner; ++j) {
+            const double val = row_v[static_cast<size_t>(j)];
+            norm_sq += val * val;
+        }
+        const float denom = static_cast<float>(std::sqrt(norm_sq));
+        const float scale = (denom > 1e-12f) ? (wg[static_cast<size_t>(oc)] / denom) : 0.0f;
+
+        // Reorder [in_ch, k] -> [k, in_ch] so im2col matches GGML mul_mat layout
+        for (int32_t ki = 0; ki < k; ++ki) {
+            for (int32_t ic = 0; ic < in_ch; ++ic) {
+                const size_t src_idx = static_cast<size_t>(ic) * k + ki;
+                const size_t dst_idx = static_cast<size_t>(ki) * in_ch + ic;
+                row_gemm[dst_idx] = row_v[src_idx] * scale;
+            }
+        }
+
+        const size_t dst_byte_off = static_cast<size_t>(oc) * row_stride_bytes;
+        if (dst_is_host) {
+            uint8_t * dst_row = static_cast<uint8_t *>(dst_tensor->data) + dst_byte_off;
+            if (dst_is_f16) {
+                ggml_fp32_to_fp16_row(row_gemm.data(), reinterpret_cast<ggml_fp16_t *>(dst_row), inner);
+            } else {
+                std::memcpy(dst_row, row_gemm.data(), static_cast<size_t>(inner) * sizeof(float));
+            }
+        } else {
+            if (dst_is_f16) {
+                ggml_fp32_to_fp16_row(row_gemm.data(), row_f16.data(), inner);
+                ggml_backend_tensor_set(dst_tensor, row_f16.data(), dst_byte_off,
+                                        static_cast<size_t>(inner) * sizeof(ggml_fp16_t));
+            } else {
+                ggml_backend_tensor_set(dst_tensor, row_gemm.data(), dst_byte_off,
+                                        static_cast<size_t>(inner) * sizeof(float));
+            }
+        }
+    }
+
+    advise_tensor_dontneed(mapped, data_offset, it_v->second);
+    return true;
+}
+
+bool stream_fold_conv_transpose1d_to_tensor(
+    const TensorMetaMap & tmap,
+    const std::string & prefix,
+    int32_t in_ch,
+    int32_t out_ch,
+    int32_t k,
+    size_t data_offset,
+    const qwen3_tts::MappedFile * mapped,
+    FILE * fp,
+    struct ggml_tensor * dst_tensor,
+    std::vector<float> * out_bias,
+    std::string & err) {
+    auto it_g = tmap.find(prefix + ".weight_g");
+    auto it_v = tmap.find(prefix + ".weight_v");
+    if (it_g == tmap.end() || it_v == tmap.end()) {
+        err = "Missing AudioVAE weight_g/weight_v for " + prefix;
+        return false;
+    }
+    const int64_t inner = static_cast<int64_t>(out_ch) * k;
+    const int64_t expected_v = static_cast<int64_t>(in_ch) * inner;
+    if (it_g->second.nelements != in_ch || it_v->second.nelements != expected_v) {
+        err = "AudioVAE transpose weight shape mismatch at " + prefix;
+        return false;
+    }
+    if (!dst_tensor || dst_tensor->ne[0] != in_ch || dst_tensor->ne[1] != inner) {
+        err = "AudioVAE transpose destination tensor shape mismatch at " + prefix;
+        return false;
+    }
+
+    std::vector<float> wg;
+    if (!read_tensor_as_f32(it_g->second, data_offset, mapped, fp, wg, err)) {
+        return false;
+    }
+    advise_tensor_dontneed(mapped, data_offset, it_g->second);
+
+    if (out_bias) {
+        auto it_b = tmap.find(prefix + ".bias");
+        if (it_b != tmap.end()) {
+            if (!read_tensor_as_f32(it_b->second, data_offset, mapped, fp, *out_bias, err)) {
+                return false;
+            }
+            advise_tensor_dontneed(mapped, data_offset, it_b->second);
+        } else {
+            out_bias->assign(static_cast<size_t>(out_ch), 0.0f);
+        }
+    }
+
+    const bool dst_is_f16 = (dst_tensor->type == GGML_TYPE_F16);
+    const bool dst_is_host =
+        dst_tensor->buffer && ggml_backend_buffer_is_host(dst_tensor->buffer) && dst_tensor->data != nullptr;
+    const size_t row_stride_bytes = static_cast<size_t>(dst_tensor->nb[1]);
+    const size_t elem_size = dst_is_f16 ? sizeof(ggml_fp16_t) : sizeof(float);
+
+    constexpr int32_t kTileInCh = 64;
+    std::vector<float> tile_v;
+    std::vector<float> out_tile_f32(static_cast<size_t>(kTileInCh));
+    std::vector<ggml_fp16_t> out_tile_f16(dst_is_f16 && !dst_is_host ? static_cast<size_t>(kTileInCh) : 0);
+    std::vector<uint8_t> raw_scratch;
+
+    for (int32_t ic0 = 0; ic0 < in_ch; ic0 += kTileInCh) {
+        const int32_t B = std::min<int32_t>(kTileInCh, in_ch - ic0);
+        const int64_t elem_off = static_cast<int64_t>(ic0) * inner;
+        const int64_t elem_cnt = static_cast<int64_t>(B) * inner;
+        if (!read_tensor_slice_as_f32(it_v->second, elem_off, elem_cnt, data_offset, mapped, fp,
+                                      tile_v, raw_scratch, err)) {
+            return false;
+        }
+
+        // Fold weight_norm in-place per input channel in this tile (peak <= 4 MiB)
+        for (int32_t b = 0; b < B; ++b) {
+            float * ic_ptr = tile_v.data() + static_cast<size_t>(b) * static_cast<size_t>(inner);
+            double norm_sq = 0.0;
+            for (int64_t j = 0; j < inner; ++j) {
+                const double val = ic_ptr[j];
+                norm_sq += val * val;
+            }
+            const float denom = static_cast<float>(std::sqrt(norm_sq));
+            const float scale = (denom > 1e-12f) ? (wg[static_cast<size_t>(ic0 + b)] / denom) : 0.0f;
+            for (int64_t j = 0; j < inner; ++j) {
+                ic_ptr[j] *= scale;
+            }
+        }
+
+        // Transpose PyTorch [in_ch, out_ch, k] -> GGML W_gemm [in_ch, k * out_ch]
+        for (int32_t ki = 0; ki < k; ++ki) {
+            for (int32_t oc = 0; oc < out_ch; ++oc) {
+                const size_t dst_row = static_cast<size_t>(ki) * out_ch + oc;
+                for (int32_t b = 0; b < B; ++b) {
+                    const size_t src_idx = (static_cast<size_t>(b) * out_ch + oc) * k + ki;
+                    out_tile_f32[static_cast<size_t>(b)] = tile_v[src_idx];
+                }
+                const size_t dst_byte_off = dst_row * row_stride_bytes + static_cast<size_t>(ic0) * elem_size;
+                if (dst_is_host) {
+                    uint8_t * dst_ptr = static_cast<uint8_t *>(dst_tensor->data) + dst_byte_off;
+                    if (dst_is_f16) {
+                        ggml_fp32_to_fp16_row(out_tile_f32.data(), reinterpret_cast<ggml_fp16_t *>(dst_ptr), B);
+                    } else {
+                        std::memcpy(dst_ptr, out_tile_f32.data(), static_cast<size_t>(B) * sizeof(float));
+                    }
+                } else {
+                    if (dst_is_f16) {
+                        ggml_fp32_to_fp16_row(out_tile_f32.data(), out_tile_f16.data(), B);
+                        ggml_backend_tensor_set(dst_tensor, out_tile_f16.data(), dst_byte_off,
+                                                static_cast<size_t>(B) * sizeof(ggml_fp16_t));
+                    } else {
+                        ggml_backend_tensor_set(dst_tensor, out_tile_f32.data(), dst_byte_off,
+                                                static_cast<size_t>(B) * sizeof(float));
+                    }
+                }
+            }
+        }
+    }
+
+    advise_tensor_dontneed(mapped, data_offset, it_v->second);
     return true;
 }
 
@@ -261,7 +567,6 @@ bool load_snake_alpha(
     FILE * fp,
     std::vector<float> & alpha,
     std::vector<float> & inv_alpha,
-    std::vector<GgufTensorMeta> & consumed_metas,
     std::string & err) {
     auto it = tmap.find(name);
     if (it == tmap.end() || it->second.nelements != channels) {
@@ -271,10 +576,430 @@ bool load_snake_alpha(
     if (!read_tensor_as_f32(it->second, data_offset, mapped, fp, alpha, err)) {
         return false;
     }
-    consumed_metas.push_back(it->second);
+    advise_tensor_dontneed(mapped, data_offset, it->second);
     inv_alpha.resize(static_cast<size_t>(channels));
     for (int32_t c = 0; c < channels; ++c) {
         inv_alpha[static_cast<size_t>(c)] = 1.0f / (alpha[static_cast<size_t>(c)] + 1e-9f);
+    }
+    return true;
+}
+
+bool load_dw_conv1d_host(
+    const TensorMetaMap & tmap,
+    VAEFoldedConv & c,
+    const std::string & prefix,
+    int32_t ch,
+    int32_t k,
+    int32_t dilation,
+    int32_t pad_left,
+    size_t data_offset,
+    const qwen3_tts::MappedFile * mapped,
+    FILE * fp,
+    std::string & err) {
+    c.in_ch = ch;
+    c.out_ch = ch;
+    c.kernel = k;
+    c.stride = 1;
+    c.dilation = dilation;
+    c.pad_left = pad_left;
+    c.depthwise = true;
+
+    std::vector<float> raw_w;
+    if (!fold_weight_norm(tmap, prefix, ch, 1, k, data_offset, mapped, fp, raw_w, &c.host_bias, err)) {
+        return false;
+    }
+    // Transpose [ch, k] -> [k, ch] so inner channel loop is unit-stride SIMD
+    c.host_dw_weight.resize(static_cast<size_t>(k) * ch);
+    for (int32_t c_idx = 0; c_idx < ch; ++c_idx) {
+        for (int32_t ki = 0; ki < k; ++ki) {
+            c.host_dw_weight[static_cast<size_t>(ki) * ch + c_idx] =
+                raw_w[static_cast<size_t>(c_idx) * k + ki];
+        }
+    }
+    return true;
+}
+
+bool load_audiovae_encoder_from_tmap(
+    const TensorMetaMap & tmap,
+    const VoxCPM2AudioVAEConfig & vcfg,
+    size_t data_offset,
+    const qwen3_tts::MappedFile * mapped,
+    FILE * fp,
+    ggml_backend_t backend,
+    AudioVAEWeights & out_vae_weights,
+    std::string & err) {
+    free_audiovae_encoder_weights(out_vae_weights);
+
+    ggml_backend_dev_t device = backend ? ggml_backend_get_device(backend) : nullptr;
+    const bool is_cpu_backend = device && ggml_backend_dev_type(device) == GGML_BACKEND_DEVICE_TYPE_CPU;
+    const enum ggml_type vae_gemm_type = (is_cpu_backend && !vae_force_f32_enabled()) ? GGML_TYPE_F16 : GGML_TYPE_F32;
+
+    const size_t n_blocks = vcfg.encoder_rates.size();
+    const size_t n_enc_tensors = 1 + n_blocks * 4 + 1;
+    struct ggml_init_params enc_init_p = { (n_enc_tensors + 4) * ggml_tensor_overhead(), nullptr, true };
+    out_vae_weights.enc_ctx = ggml_init(enc_init_p);
+    if (!out_vae_weights.enc_ctx) {
+        err = "Failed to initialize GGML context for AudioVAE encoder";
+        return false;
+    }
+
+    // 1. Pre-create encoder GGML tensors and allocate backend buffer upfront
+    out_vae_weights.enc_first.in_ch = 1;
+    out_vae_weights.enc_first.out_ch = vcfg.encoder_dim;
+    out_vae_weights.enc_first.kernel = 7;
+    out_vae_weights.enc_first.stride = 1;
+    out_vae_weights.enc_first.dilation = 1;
+    out_vae_weights.enc_first.pad_left = 6;
+    out_vae_weights.enc_first.depthwise = false;
+    out_vae_weights.enc_first.w_gemm = ggml_new_tensor_2d(
+        out_vae_weights.enc_ctx, vae_gemm_type, 7, vcfg.encoder_dim);
+
+    out_vae_weights.enc_blocks.resize(n_blocks);
+    int32_t cur_dim = vcfg.encoder_dim;
+    const int32_t dilations[3] = {1, 3, 9};
+    for (size_t bi = 0; bi < n_blocks; ++bi) {
+        auto & blk = out_vae_weights.enc_blocks[bi];
+        const int32_t stride = vcfg.encoder_rates[bi];
+        const int32_t next_dim = cur_dim * 2;
+        blk.input_ch = cur_dim;
+        blk.output_ch = next_dim;
+        blk.stride = stride;
+        blk.res_units.resize(3);
+        for (int r = 0; r < 3; ++r) {
+            auto & c2 = blk.res_units[static_cast<size_t>(r)].conv2;
+            c2.in_ch = cur_dim;
+            c2.out_ch = cur_dim;
+            c2.kernel = 1;
+            c2.stride = 1;
+            c2.dilation = 1;
+            c2.pad_left = 0;
+            c2.depthwise = false;
+            c2.w_gemm = ggml_new_tensor_2d(out_vae_weights.enc_ctx, vae_gemm_type, cur_dim, cur_dim);
+        }
+        blk.downsample.in_ch = cur_dim;
+        blk.downsample.out_ch = next_dim;
+        blk.downsample.kernel = 2 * stride;
+        blk.downsample.stride = stride;
+        blk.downsample.dilation = 1;
+        blk.downsample.pad_left = ((stride + 1) / 2) * 2 - (stride % 2);
+        blk.downsample.depthwise = false;
+        blk.downsample.w_gemm = ggml_new_tensor_2d(
+            out_vae_weights.enc_ctx,
+            vae_gemm_type,
+            static_cast<int64_t>(blk.downsample.kernel) * cur_dim,
+            next_dim);
+        cur_dim = next_dim;
+    }
+
+    out_vae_weights.enc_fc_mu.in_ch = cur_dim;
+    out_vae_weights.enc_fc_mu.out_ch = vcfg.latent_dim;
+    out_vae_weights.enc_fc_mu.kernel = 3;
+    out_vae_weights.enc_fc_mu.stride = 1;
+    out_vae_weights.enc_fc_mu.dilation = 1;
+    out_vae_weights.enc_fc_mu.pad_left = 2;
+    out_vae_weights.enc_fc_mu.depthwise = false;
+    out_vae_weights.enc_fc_mu.w_gemm = ggml_new_tensor_2d(
+        out_vae_weights.enc_ctx, vae_gemm_type, static_cast<int64_t>(3) * cur_dim, vcfg.latent_dim);
+
+    out_vae_weights.enc_buffer = ggml_backend_alloc_ctx_tensors(out_vae_weights.enc_ctx, backend);
+    if (!out_vae_weights.enc_buffer) {
+        free_audiovae_encoder_weights(out_vae_weights);
+        err = "Failed to allocate AudioVAE encoder backend buffer";
+        return false;
+    }
+    ggml_backend_buffer_set_usage(out_vae_weights.enc_buffer, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+
+    // 2. Stream-fold weights row-by-row directly into enc_buffer & evict source mmap pages
+    if (!stream_fold_conv1d_to_tensor(
+            tmap, "audiovae_weights/encoder.block.0",
+            1, vcfg.encoder_dim, 7, data_offset, mapped, fp,
+            out_vae_weights.enc_first.w_gemm, &out_vae_weights.enc_first.host_bias, err)) {
+        free_audiovae_encoder_weights(out_vae_weights);
+        return false;
+    }
+
+    for (size_t bi = 0; bi < n_blocks; ++bi) {
+        auto & blk = out_vae_weights.enc_blocks[bi];
+        const std::string bpref = "audiovae_weights/encoder.block." + std::to_string(bi + 1) + ".block";
+        for (int r = 0; r < 3; ++r) {
+            auto & ru = blk.res_units[static_cast<size_t>(r)];
+            const std::string rpref = bpref + "." + std::to_string(r) + ".block";
+            const int32_t d = dilations[r];
+            const int32_t pad = ((7 - 1) * d) / 2 * 2;
+            if (!load_snake_alpha(tmap, rpref + ".0.alpha", blk.input_ch, data_offset, mapped, fp,
+                                  ru.alpha1, ru.inv_alpha1, err) ||
+                !load_dw_conv1d_host(tmap, ru.conv1, rpref + ".1", blk.input_ch, 7, d, pad,
+                                     data_offset, mapped, fp, err) ||
+                !load_snake_alpha(tmap, rpref + ".2.alpha", blk.input_ch, data_offset, mapped, fp,
+                                  ru.alpha2, ru.inv_alpha2, err) ||
+                !stream_fold_conv1d_to_tensor(tmap, rpref + ".3", blk.input_ch, blk.input_ch, 1,
+                                              data_offset, mapped, fp, ru.conv2.w_gemm, &ru.conv2.host_bias, err)) {
+                free_audiovae_encoder_weights(out_vae_weights);
+                return false;
+            }
+        }
+        if (!load_snake_alpha(tmap, bpref + ".3.alpha", blk.input_ch, data_offset, mapped, fp,
+                              blk.snake_alpha, blk.snake_inv_alpha, err) ||
+            !stream_fold_conv1d_to_tensor(tmap, bpref + ".4", blk.input_ch, blk.output_ch,
+                                          blk.downsample.kernel, data_offset, mapped, fp,
+                                          blk.downsample.w_gemm, &blk.downsample.host_bias, err)) {
+            free_audiovae_encoder_weights(out_vae_weights);
+            return false;
+        }
+    }
+
+    if (!stream_fold_conv1d_to_tensor(
+            tmap, "audiovae_weights/encoder.fc_mu",
+            cur_dim, vcfg.latent_dim, 3, data_offset, mapped, fp,
+            out_vae_weights.enc_fc_mu.w_gemm, &out_vae_weights.enc_fc_mu.host_bias, err)) {
+        free_audiovae_encoder_weights(out_vae_weights);
+        return false;
+    }
+
+    out_vae_weights.encoder_loaded = true;
+    return true;
+}
+
+bool load_audiovae_decoder_from_tmap(
+    const TensorMetaMap & tmap,
+    const VoxCPM2AudioVAEConfig & vcfg,
+    size_t data_offset,
+    const qwen3_tts::MappedFile * mapped,
+    FILE * fp,
+    ggml_backend_t backend,
+    AudioVAEWeights & out_vae_weights,
+    std::string & err) {
+    free_audiovae_decoder_weights(out_vae_weights);
+
+    ggml_backend_dev_t device = backend ? ggml_backend_get_device(backend) : nullptr;
+    const bool is_cpu_backend = device && ggml_backend_dev_type(device) == GGML_BACKEND_DEVICE_TYPE_CPU;
+    const enum ggml_type vae_gemm_type = (is_cpu_backend && !vae_force_f32_enabled()) ? GGML_TYPE_F16 : GGML_TYPE_F32;
+
+    int32_t sr_idx = 0;
+    for (int32_t b : vcfg.sr_bin_boundaries) {
+        if (vcfg.out_sample_rate > b) ++sr_idx;
+    }
+
+    const int32_t n_dec_blocks = static_cast<int32_t>(vcfg.decoder_rates.size());
+    const size_t n_dec_tensors = 1 + static_cast<size_t>(n_dec_blocks) * 4;
+    struct ggml_init_params dec_init_p = { (n_dec_tensors + 4) * ggml_tensor_overhead(), nullptr, true };
+    out_vae_weights.dec_ctx = ggml_init(dec_init_p);
+    if (!out_vae_weights.dec_ctx) {
+        err = "Failed to initialize GGML context for AudioVAE decoder";
+        return false;
+    }
+
+    // 1. Pre-create decoder GGML tensors and allocate backend buffer upfront
+    out_vae_weights.dec_first_pw.in_ch = vcfg.latent_dim;
+    out_vae_weights.dec_first_pw.out_ch = vcfg.decoder_dim;
+    out_vae_weights.dec_first_pw.kernel = 1;
+    out_vae_weights.dec_first_pw.stride = 1;
+    out_vae_weights.dec_first_pw.dilation = 1;
+    out_vae_weights.dec_first_pw.pad_left = 0;
+    out_vae_weights.dec_first_pw.depthwise = false;
+    out_vae_weights.dec_first_pw.w_gemm = ggml_new_tensor_2d(
+        out_vae_weights.dec_ctx, vae_gemm_type, vcfg.latent_dim, vcfg.decoder_dim);
+
+    out_vae_weights.dec_blocks.resize(static_cast<size_t>(n_dec_blocks));
+    for (int32_t bi = 0; bi < n_dec_blocks; ++bi) {
+        auto & blk = out_vae_weights.dec_blocks[static_cast<size_t>(bi)];
+        const int32_t stride = vcfg.decoder_rates[static_cast<size_t>(bi)];
+        const int32_t in_ch = vcfg.decoder_dim >> bi;
+        const int32_t out_ch = vcfg.decoder_dim >> (bi + 1);
+        const int32_t k = 2 * stride;
+        blk.input_ch = in_ch;
+        blk.output_ch = out_ch;
+        blk.stride = stride;
+
+        blk.upsample.in_ch = in_ch;
+        blk.upsample.out_ch = out_ch;
+        blk.upsample.kernel = k;
+        blk.upsample.stride = stride;
+        blk.upsample.dilation = 1;
+        blk.upsample.depthwise = false;
+        blk.upsample.w_gemm = ggml_new_tensor_2d(
+            out_vae_weights.dec_ctx, vae_gemm_type, in_ch, static_cast<int64_t>(k) * out_ch);
+
+        blk.res_units.resize(3);
+        for (int r = 0; r < 3; ++r) {
+            auto & c2 = blk.res_units[static_cast<size_t>(r)].conv2;
+            c2.in_ch = out_ch;
+            c2.out_ch = out_ch;
+            c2.kernel = 1;
+            c2.stride = 1;
+            c2.dilation = 1;
+            c2.pad_left = 0;
+            c2.depthwise = false;
+            c2.w_gemm = ggml_new_tensor_2d(out_vae_weights.dec_ctx, vae_gemm_type, out_ch, out_ch);
+        }
+    }
+
+    out_vae_weights.dec_buffer = ggml_backend_alloc_ctx_tensors(out_vae_weights.dec_ctx, backend);
+    if (!out_vae_weights.dec_buffer) {
+        free_audiovae_decoder_weights(out_vae_weights);
+        err = "Failed to allocate AudioVAE decoder backend buffer";
+        return false;
+    }
+    ggml_backend_buffer_set_usage(out_vae_weights.dec_buffer, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+
+    // 2. Stream-fold decoder weights row/tile-by-row directly into dec_buffer
+    if (!load_dw_conv1d_host(tmap, out_vae_weights.dec_first_dw, "audiovae_weights/decoder.model.0",
+                             vcfg.latent_dim, 7, 1, 6, data_offset, mapped, fp, err) ||
+        !stream_fold_conv1d_to_tensor(tmap, "audiovae_weights/decoder.model.1",
+                                      vcfg.latent_dim, vcfg.decoder_dim, 1, data_offset, mapped, fp,
+                                      out_vae_weights.dec_first_pw.w_gemm,
+                                      &out_vae_weights.dec_first_pw.host_bias, err)) {
+        free_audiovae_decoder_weights(out_vae_weights);
+        return false;
+    }
+
+    const int32_t dilations[3] = {1, 3, 9};
+    for (int32_t bi = 0; bi < n_dec_blocks; ++bi) {
+        auto & blk = out_vae_weights.dec_blocks[static_cast<size_t>(bi)];
+        const int32_t model_idx = bi + 2;
+        const std::string sr_pref = "audiovae_weights/decoder.sr_cond_model." + std::to_string(model_idx);
+        auto it_sc = tmap.find(sr_pref + ".scale_embed.weight");
+        auto it_bi = tmap.find(sr_pref + ".bias_embed.weight");
+        if (it_sc != tmap.end() && it_bi != tmap.end()) {
+            std::vector<float> all_sc, all_bi;
+            if (!read_tensor_as_f32(it_sc->second, data_offset, mapped, fp, all_sc, err) ||
+                !read_tensor_as_f32(it_bi->second, data_offset, mapped, fp, all_bi, err)) {
+                free_audiovae_decoder_weights(out_vae_weights);
+                return false;
+            }
+            advise_tensor_dontneed(mapped, data_offset, it_sc->second);
+            advise_tensor_dontneed(mapped, data_offset, it_bi->second);
+            const int32_t n_rows = static_cast<int32_t>(it_sc->second.ne[1]);
+            const int32_t clamped_sr = std::min(std::max(sr_idx, 0), std::max(0, n_rows - 1));
+            const size_t off = static_cast<size_t>(clamped_sr) * blk.input_ch;
+            blk.sr_scale.assign(all_sc.begin() + off, all_sc.begin() + off + blk.input_ch);
+            blk.sr_bias.assign(all_bi.begin() + off, all_bi.begin() + off + blk.input_ch);
+        }
+
+        const std::string bpref = "audiovae_weights/decoder.model." + std::to_string(model_idx) + ".block";
+        if (!load_snake_alpha(tmap, bpref + ".0.alpha", blk.input_ch, data_offset, mapped, fp,
+                              blk.snake_alpha, blk.snake_inv_alpha, err) ||
+            !stream_fold_conv_transpose1d_to_tensor(
+                tmap, bpref + ".1", blk.input_ch, blk.output_ch, blk.upsample.kernel,
+                data_offset, mapped, fp, blk.upsample.w_gemm, &blk.upsample.host_bias, err)) {
+            free_audiovae_decoder_weights(out_vae_weights);
+            return false;
+        }
+
+        for (int r = 0; r < 3; ++r) {
+            auto & ru = blk.res_units[static_cast<size_t>(r)];
+            const std::string rpref = bpref + "." + std::to_string(r + 2) + ".block";
+            const int32_t d = dilations[r];
+            const int32_t pad = ((7 - 1) * d) / 2 * 2;
+            if (!load_snake_alpha(tmap, rpref + ".0.alpha", blk.output_ch, data_offset, mapped, fp,
+                                  ru.alpha1, ru.inv_alpha1, err) ||
+                !load_dw_conv1d_host(tmap, ru.conv1, rpref + ".1", blk.output_ch, 7, d, pad,
+                                     data_offset, mapped, fp, err) ||
+                !load_snake_alpha(tmap, rpref + ".2.alpha", blk.output_ch, data_offset, mapped, fp,
+                                  ru.alpha2, ru.inv_alpha2, err) ||
+                !stream_fold_conv1d_to_tensor(tmap, rpref + ".3", blk.output_ch, blk.output_ch, 1,
+                                              data_offset, mapped, fp, ru.conv2.w_gemm, &ru.conv2.host_bias, err)) {
+                free_audiovae_decoder_weights(out_vae_weights);
+                return false;
+            }
+        }
+    }
+
+    const int32_t final_dim = vcfg.decoder_dim >> n_dec_blocks; // 32
+    const std::string final_snake_name =
+        "audiovae_weights/decoder.model." + std::to_string(n_dec_blocks + 2) + ".alpha";
+    const std::string final_conv_name =
+        "audiovae_weights/decoder.model." + std::to_string(n_dec_blocks + 3);
+    if (!load_snake_alpha(tmap, final_snake_name, final_dim, data_offset, mapped, fp,
+                          out_vae_weights.dec_final_alpha, out_vae_weights.dec_final_inv_alpha, err)) {
+        free_audiovae_decoder_weights(out_vae_weights);
+        return false;
+    }
+
+    out_vae_weights.dec_final_conv.in_ch = final_dim;
+    out_vae_weights.dec_final_conv.out_ch = 1;
+    out_vae_weights.dec_final_conv.kernel = 7;
+    out_vae_weights.dec_final_conv.stride = 1;
+    out_vae_weights.dec_final_conv.dilation = 1;
+    out_vae_weights.dec_final_conv.pad_left = 6;
+    std::vector<float> raw_final;
+    if (!fold_weight_norm(tmap, final_conv_name, 1, final_dim, 7, data_offset, mapped, fp,
+                          raw_final, &out_vae_weights.dec_final_conv.host_bias, err)) {
+        free_audiovae_decoder_weights(out_vae_weights);
+        return false;
+    }
+    out_vae_weights.dec_final_conv.host_dw_weight.resize(static_cast<size_t>(7) * final_dim);
+    for (int32_t ki = 0; ki < 7; ++ki) {
+        for (int32_t ic = 0; ic < final_dim; ++ic) {
+            out_vae_weights.dec_final_conv.host_dw_weight[static_cast<size_t>(ki) * final_dim + ic] =
+                raw_final[static_cast<size_t>(ic) * 7 + ki];
+        }
+    }
+
+    out_vae_weights.decoder_loaded = true;
+    return true;
+}
+
+void index_gguf_tensors(
+    struct gguf_context * ctx,
+    struct ggml_context * meta_ctx,
+    TensorMetaMap & tmap,
+    const char * prefix_filter) {
+    const int64_t n_tensors = gguf_get_n_tensors(ctx);
+    const int64_t tnames_id = gguf_find_key(ctx, "audiocpp.tensor_names");
+    const bool have_full_names =
+        (tnames_id >= 0 && gguf_get_arr_n(ctx, tnames_id) == static_cast<size_t>(n_tensors));
+    const size_t prefix_len = prefix_filter ? std::strlen(prefix_filter) : 0;
+
+    tmap.reserve(prefix_len > 0 ? 128 : static_cast<size_t>(n_tensors));
+    for (int64_t i = 0; i < n_tensors; ++i) {
+        const char * gguf_name = gguf_get_tensor_name(ctx, i);
+        struct ggml_tensor * mt = ggml_get_tensor(meta_ctx, gguf_name);
+        if (!mt) continue;
+        const char * full_name = have_full_names ? gguf_get_arr_str(ctx, tnames_id, i) : gguf_name;
+        if (!full_name || full_name[0] == '\0') full_name = gguf_name;
+        if (prefix_len > 0 && std::strncmp(full_name, prefix_filter, prefix_len) != 0) {
+            continue;
+        }
+        GgufTensorMeta m;
+        m.idx = i;
+        m.type = mt->type;
+        m.offset = gguf_get_tensor_offset(ctx, i);
+        m.size = gguf_get_tensor_size(ctx, i);
+        m.n_dims = ggml_n_dims(mt);
+        for (int d = 0; d < 4; ++d) m.ne[d] = mt->ne[d];
+        m.nelements = ggml_nelements(mt);
+        tmap.emplace(full_name, m);
+    }
+}
+
+bool open_gguf_reader(
+    const std::string & path,
+    size_t data_offset,
+    ggml_backend_t backend,
+    bool & out_is_cpu_backend,
+    ggml_backend_dev_t & out_device,
+    std::shared_ptr<qwen3_tts::MappedFile> & out_mapped,
+    FILE * & out_fp,
+    std::string & err) {
+    out_device = backend ? ggml_backend_get_device(backend) : nullptr;
+    out_is_cpu_backend = out_device && ggml_backend_dev_type(out_device) == GGML_BACKEND_DEVICE_TYPE_CPU;
+    out_mapped.reset();
+    out_fp = nullptr;
+
+    if (out_is_cpu_backend) {
+        auto candidate = std::make_shared<qwen3_tts::MappedFile>();
+        std::string map_err;
+        if (candidate->open(path, map_err) && candidate->size() > data_offset) {
+            out_mapped = std::move(candidate);
+        }
+    }
+    if (!out_mapped) {
+        out_fp = std::fopen(path.c_str(), "rb");
+        if (!out_fp) {
+            err = "Failed to open VoxCPM2 GGUF for reading: " + path;
+            return false;
+        }
     }
     return true;
 }
@@ -417,19 +1142,86 @@ void free_voxcpm2_model_weights(VoxCPM2ModelWeights & w) {
     w.locdit = TransformerWeights{};
 }
 
-void free_audiovae_weights(AudioVAEWeights & w) {
-    if (w.buffer) {
-        ggml_backend_buffer_free(w.buffer);
-        w.buffer = nullptr;
+void free_audiovae_encoder_weights(AudioVAEWeights & w) {
+    if (w.enc_buffer) {
+        ggml_backend_buffer_free(w.enc_buffer);
+        w.enc_buffer = nullptr;
     }
-    if (w.ctx) {
-        ggml_free(w.ctx);
-        w.ctx = nullptr;
+    if (w.enc_ctx) {
+        ggml_free(w.enc_ctx);
+        w.enc_ctx = nullptr;
     }
     w.encoder_loaded = false;
-    w.decoder_loaded = false;
+    w.enc_first = VAEFoldedConv{};
     w.enc_blocks.clear();
+    w.enc_fc_mu = VAEFoldedConv{};
+}
+
+void free_audiovae_decoder_weights(AudioVAEWeights & w) {
+    if (w.dec_buffer) {
+        ggml_backend_buffer_free(w.dec_buffer);
+        w.dec_buffer = nullptr;
+    }
+    if (w.dec_ctx) {
+        ggml_free(w.dec_ctx);
+        w.dec_ctx = nullptr;
+    }
+    w.decoder_loaded = false;
+    w.dec_first_dw = VAEFoldedConv{};
+    w.dec_first_pw = VAEFoldedConv{};
     w.dec_blocks.clear();
+    w.dec_final_alpha.clear();
+    w.dec_final_inv_alpha.clear();
+    w.dec_final_conv = VAEFoldedConv{};
+}
+
+void free_audiovae_weights(AudioVAEWeights & w) {
+    free_audiovae_encoder_weights(w);
+    free_audiovae_decoder_weights(w);
+}
+
+bool load_voxcpm2_audiovae_encoder(
+    const std::string & path,
+    const VoxCPM2AudioVAEConfig & vcfg,
+    ggml_backend_t backend,
+    AudioVAEWeights & out_vae_weights,
+    std::string & err) {
+    struct ggml_context * meta_ctx = nullptr;
+    struct gguf_init_params gparams = {
+        /*.no_alloc =*/ true,
+        /*.ctx      =*/ &meta_ctx,
+    };
+    struct gguf_context * ctx = gguf_init_from_file(path.c_str(), gparams);
+    if (!ctx || !meta_ctx) {
+        if (meta_ctx) ggml_free(meta_ctx);
+        if (ctx) gguf_free(ctx);
+        err = "Failed to open VoxCPM2 GGUF for lazy AudioVAE encoder: " + path;
+        return false;
+    }
+
+    auto cleanup = [&]() {
+        ggml_free(meta_ctx);
+        gguf_free(ctx);
+    };
+
+    const size_t data_offset = gguf_get_data_offset(ctx);
+    TensorMetaMap tmap;
+    index_gguf_tensors(ctx, meta_ctx, tmap, "audiovae_weights/encoder.");
+
+    bool is_cpu_backend = false;
+    ggml_backend_dev_t device = nullptr;
+    std::shared_ptr<qwen3_tts::MappedFile> mapped;
+    FILE * fp = nullptr;
+    if (!open_gguf_reader(path, data_offset, backend, is_cpu_backend, device, mapped, fp, err)) {
+        cleanup();
+        return false;
+    }
+
+    const bool ok = load_audiovae_encoder_from_tmap(
+        tmap, vcfg, data_offset, mapped.get(), fp, backend, out_vae_weights, err);
+    if (fp) std::fclose(fp);
+    cleanup();
+    return ok;
 }
 
 bool load_voxcpm2_gguf(
@@ -456,6 +1248,18 @@ bool load_voxcpm2_gguf(
         err = "Failed to open VoxCPM2 GGUF file: " + path;
         return false;
     }
+
+    struct FailCleanupGuard {
+        VoxCPM2ModelWeights & mw;
+        AudioVAEWeights & vw;
+        bool committed = false;
+        ~FailCleanupGuard() {
+            if (!committed) {
+                free_voxcpm2_model_weights(mw);
+                free_audiovae_weights(vw);
+            }
+        }
+    } fail_guard{out_model_weights, out_vae_weights, false};
 
     auto cleanup_gguf = [&]() {
         ggml_free(meta_ctx);
@@ -498,410 +1302,46 @@ bool load_voxcpm2_gguf(
         }
     }
 
-    // Index all tensors in GGUF (using audiocpp.tensor_names to resolve >63-byte truncated _audiocpp.N names)
+    // Index tensors in GGUF (using audiocpp.tensor_names to resolve >63-byte truncated _audiocpp.N names)
     const int64_t n_tensors = gguf_get_n_tensors(ctx);
     const size_t data_offset = gguf_get_data_offset(ctx);
-    const int64_t tnames_id = gguf_find_key(ctx, "audiocpp.tensor_names");
-    const bool have_full_names =
-        (tnames_id >= 0 && gguf_get_arr_n(ctx, tnames_id) == static_cast<size_t>(n_tensors));
     TensorMetaMap tmap;
-    tmap.reserve(static_cast<size_t>(n_tensors));
-    for (int64_t i = 0; i < n_tensors; ++i) {
-        const char * gguf_name = gguf_get_tensor_name(ctx, i);
-        struct ggml_tensor * mt = ggml_get_tensor(meta_ctx, gguf_name);
-        if (!mt) continue;
-        const char * full_name = have_full_names ? gguf_get_arr_str(ctx, tnames_id, i) : gguf_name;
-        if (!full_name || full_name[0] == '\0') full_name = gguf_name;
-        GgufTensorMeta m;
-        m.idx = i;
-        m.type = mt->type;
-        m.offset = gguf_get_tensor_offset(ctx, i);
-        m.size = gguf_get_tensor_size(ctx, i);
-        m.n_dims = ggml_n_dims(mt);
-        for (int d = 0; d < 4; ++d) m.ne[d] = mt->ne[d];
-        m.nelements = ggml_nelements(mt);
-        tmap.emplace(full_name, m);
-    }
+    index_gguf_tensors(ctx, meta_ctx, tmap, encoder_only ? "audiovae_weights/encoder." : nullptr);
 
     // Open read-only mmap file on CPU backend for zero-copy & MADV_DONTNEED
-    ggml_backend_dev_t device = backend ? ggml_backend_get_device(backend) : nullptr;
-    const bool is_cpu_backend = device && ggml_backend_dev_type(device) == GGML_BACKEND_DEVICE_TYPE_CPU;
-
+    bool is_cpu_backend = false;
+    ggml_backend_dev_t device = nullptr;
     std::shared_ptr<qwen3_tts::MappedFile> mapped;
     FILE * fp = nullptr;
-    if (is_cpu_backend) {
-        auto candidate = std::make_shared<qwen3_tts::MappedFile>();
-        std::string map_err;
-        if (candidate->open(path, map_err) && candidate->size() > data_offset) {
-            mapped = std::move(candidate);
-        }
+    if (!open_gguf_reader(path, data_offset, backend, is_cpu_backend, device, mapped, fp, err)) {
+        cleanup_gguf();
+        return false;
     }
-    if (!mapped) {
-        fp = std::fopen(path.c_str(), "rb");
-        if (!fp) {
-            cleanup_gguf();
-            err = "Failed to open VoxCPM2 GGUF for reading: " + path;
-            return false;
-        }
-    }
-
-    std::vector<GgufTensorMeta> evict_metas;
-    evict_metas.reserve(static_cast<size_t>(n_tensors));
 
     // =========================================================================
-    // Part 1: Load & pre-fold AudioVAE V2 weights
+    // Part 1: Stream-fold AudioVAE V2 weights (Encoder only OR Decoder only;
+    // encoder is lazy-loaded on demand when raw WAV cloning/profile extraction runs).
     // =========================================================================
-    {
-        const auto & vcfg = out_cfg.vae;
-        const bool use_f16_vae = is_cpu_backend && !vae_force_f32_enabled();
-        const enum ggml_type vae_gemm_type = use_f16_vae ? GGML_TYPE_F16 : GGML_TYPE_F32;
-
-        // Calculate SR bin bucket index for out_sample_rate (48000 -> bin 3)
-        int32_t sr_idx = 0;
-        for (int32_t b : vcfg.sr_bin_boundaries) {
-            if (vcfg.out_sample_rate > b) ++sr_idx;
-        }
-
-        // Helper to build a GEMM-ready Conv1d weight tensor [k * in_ch, out_ch]
-        struct PendingVaeTensor {
-            struct ggml_tensor ** dst_ptr;
-            int64_t ne0;
-            int64_t ne1;
-            enum ggml_type type;
-            std::vector<float> f32_data;
-        };
-        std::vector<PendingVaeTensor> pending_vae;
-
-        auto make_conv1d_gemm = [&](VAEFoldedConv & c,
-                                    const std::string & prefix,
-                                    int32_t in_ch,
-                                    int32_t out_ch,
-                                    int32_t k,
-                                    int32_t stride,
-                                    int32_t dilation,
-                                    int32_t pad_left) -> bool {
-            c.in_ch = in_ch;
-            c.out_ch = out_ch;
-            c.kernel = k;
-            c.stride = stride;
-            c.dilation = dilation;
-            c.pad_left = pad_left;
-            c.depthwise = false;
-
-            std::vector<float> raw_w;
-            if (!fold_weight_norm(tmap, prefix, out_ch, in_ch, k, data_offset, mapped.get(), fp,
-                                  raw_w, &c.host_bias, evict_metas, err)) {
-                return false;
-            }
-
-            // Reorder PyTorch [out_ch, in_ch, k] -> GGML [k * in_ch, out_ch]
-            // where row oc has contiguous blocks [ki][ic] so im2col matches!
-            std::vector<float> gemm_w(static_cast<size_t>(out_ch) * k * in_ch);
-            for (int32_t oc = 0; oc < out_ch; ++oc) {
-                for (int32_t ki = 0; ki < k; ++ki) {
-                    for (int32_t ic = 0; ic < in_ch; ++ic) {
-                        const size_t src_idx = (static_cast<size_t>(oc) * in_ch + ic) * k + ki;
-                        const size_t dst_idx = (static_cast<size_t>(oc) * k + ki) * in_ch + ic;
-                        gemm_w[dst_idx] = raw_w[src_idx];
-                    }
-                }
-            }
-
-            pending_vae.push_back(PendingVaeTensor{
-                &c.w_gemm,
-                static_cast<int64_t>(k) * in_ch,
-                out_ch,
-                vae_gemm_type,
-                std::move(gemm_w),
-            });
-            return true;
-        };
-
-        auto make_dw_conv1d = [&](VAEFoldedConv & c,
-                                  const std::string & prefix,
-                                  int32_t ch,
-                                  int32_t k,
-                                  int32_t dilation,
-                                  int32_t pad_left) -> bool {
-            c.in_ch = ch;
-            c.out_ch = ch;
-            c.kernel = k;
-            c.stride = 1;
-            c.dilation = dilation;
-            c.pad_left = pad_left;
-            c.depthwise = true;
-
-            std::vector<float> raw_w;
-            if (!fold_weight_norm(tmap, prefix, ch, 1, k, data_offset, mapped.get(), fp,
-                                  raw_w, &c.host_bias, evict_metas, err)) {
-                return false;
-            }
-            // Transpose [ch, k] -> [k, ch] so inner channel loop is unit-stride SIMD!
-            c.host_dw_weight.resize(static_cast<size_t>(k) * ch);
-            for (int32_t c_idx = 0; c_idx < ch; ++c_idx) {
-                for (int32_t ki = 0; ki < k; ++ki) {
-                    c.host_dw_weight[static_cast<size_t>(ki) * ch + c_idx] =
-                        raw_w[static_cast<size_t>(c_idx) * k + ki];
-                }
-            }
-            return true;
-        };
-
-        // Always load AudioVAE Encoder
-        {
-            if (!make_conv1d_gemm(out_vae_weights.enc_first, "audiovae_weights/encoder.block.0",
-                                  1, vcfg.encoder_dim, 7, 1, 1, 6)) {
-                if (fp) std::fclose(fp);
-                cleanup_gguf();
-                return false;
-            }
-            int32_t cur_dim = vcfg.encoder_dim;
-            out_vae_weights.enc_blocks.resize(vcfg.encoder_rates.size());
-            const int32_t dilations[3] = {1, 3, 9};
-            for (size_t bi = 0; bi < vcfg.encoder_rates.size(); ++bi) {
-                auto & blk = out_vae_weights.enc_blocks[bi];
-                const int32_t stride = vcfg.encoder_rates[bi];
-                const int32_t next_dim = cur_dim * 2;
-                blk.input_ch = cur_dim;
-                blk.output_ch = next_dim;
-                blk.stride = stride;
-                const std::string bpref = "audiovae_weights/encoder.block." + std::to_string(bi + 1) + ".block";
-
-                blk.res_units.resize(3);
-                for (int r = 0; r < 3; ++r) {
-                    auto & ru = blk.res_units[static_cast<size_t>(r)];
-                    const std::string rpref = bpref + "." + std::to_string(r) + ".block";
-                    const int32_t d = dilations[r];
-                    const int32_t pad = ((7 - 1) * d) / 2 * 2; // 6 * d
-                    if (!load_snake_alpha(tmap, rpref + ".0.alpha", cur_dim, data_offset, mapped.get(), fp,
-                                          ru.alpha1, ru.inv_alpha1, evict_metas, err) ||
-                        !make_dw_conv1d(ru.conv1, rpref + ".1", cur_dim, 7, d, pad) ||
-                        !load_snake_alpha(tmap, rpref + ".2.alpha", cur_dim, data_offset, mapped.get(), fp,
-                                          ru.alpha2, ru.inv_alpha2, evict_metas, err) ||
-                        !make_conv1d_gemm(ru.conv2, rpref + ".3", cur_dim, cur_dim, 1, 1, 1, 0)) {
-                        if (fp) std::fclose(fp);
-                        cleanup_gguf();
-                        return false;
-                    }
-                }
-                const int32_t pad_param = (stride + 1) / 2;
-                const int32_t out_pad_param = stride % 2;
-                const int32_t pad_left = pad_param * 2 - out_pad_param; // == stride
-                if (!load_snake_alpha(tmap, bpref + ".3.alpha", cur_dim, data_offset, mapped.get(), fp,
-                                      blk.snake_alpha, blk.snake_inv_alpha, evict_metas, err) ||
-                    !make_conv1d_gemm(blk.downsample, bpref + ".4", cur_dim, next_dim,
-                                      2 * stride, stride, 1, pad_left)) {
-                    if (fp) std::fclose(fp);
-                    cleanup_gguf();
-                    return false;
-                }
-                cur_dim = next_dim;
-            }
-            if (!make_conv1d_gemm(out_vae_weights.enc_fc_mu, "audiovae_weights/encoder.fc_mu",
-                                  cur_dim, vcfg.latent_dim, 3, 1, 1, 2)) {
-                if (fp) std::fclose(fp);
-                cleanup_gguf();
-                return false;
-            }
-            out_vae_weights.encoder_loaded = true;
-        }
-
-        // Load AudioVAE Decoder unless encoder_only
-        if (!encoder_only) {
-            if (!make_dw_conv1d(out_vae_weights.dec_first_dw, "audiovae_weights/decoder.model.0",
-                                vcfg.latent_dim, 7, 1, 6) ||
-                !make_conv1d_gemm(out_vae_weights.dec_first_pw, "audiovae_weights/decoder.model.1",
-                                  vcfg.latent_dim, vcfg.decoder_dim, 1, 1, 1, 0)) {
-                if (fp) std::fclose(fp);
-                cleanup_gguf();
-                return false;
-            }
-
-            const int32_t n_dec_blocks = static_cast<int32_t>(vcfg.decoder_rates.size());
-            out_vae_weights.dec_blocks.resize(static_cast<size_t>(n_dec_blocks));
-            const int32_t dilations[3] = {1, 3, 9};
-
-            for (int32_t bi = 0; bi < n_dec_blocks; ++bi) {
-                auto & blk = out_vae_weights.dec_blocks[static_cast<size_t>(bi)];
-                const int32_t stride = vcfg.decoder_rates[static_cast<size_t>(bi)];
-                const int32_t in_ch = vcfg.decoder_dim >> bi;
-                const int32_t out_ch = vcfg.decoder_dim >> (bi + 1);
-                blk.input_ch = in_ch;
-                blk.output_ch = out_ch;
-                blk.stride = stride;
-
-                const int32_t model_idx = bi + 2;
-                const std::string sr_pref = "audiovae_weights/decoder.sr_cond_model." + std::to_string(model_idx);
-                auto it_sc = tmap.find(sr_pref + ".scale_embed.weight");
-                auto it_bi = tmap.find(sr_pref + ".bias_embed.weight");
-                if (it_sc != tmap.end() && it_bi != tmap.end()) {
-                    std::vector<float> all_sc, all_bi;
-                    if (!read_tensor_as_f32(it_sc->second, data_offset, mapped.get(), fp, all_sc, err) ||
-                        !read_tensor_as_f32(it_bi->second, data_offset, mapped.get(), fp, all_bi, err)) {
-                        if (fp) std::fclose(fp);
-                        cleanup_gguf();
-                        return false;
-                    }
-                    evict_metas.push_back(it_sc->second);
-                    evict_metas.push_back(it_bi->second);
-                    const int32_t n_rows = static_cast<int32_t>(it_sc->second.ne[1]);
-                    const int32_t clamped_sr = std::min(std::max(sr_idx, 0), std::max(0, n_rows - 1));
-                    const size_t off = static_cast<size_t>(clamped_sr) * in_ch;
-                    blk.sr_scale.assign(all_sc.begin() + off, all_sc.begin() + off + in_ch);
-                    blk.sr_bias.assign(all_bi.begin() + off, all_bi.begin() + off + in_ch);
-                }
-
-                const std::string bpref = "audiovae_weights/decoder.model." + std::to_string(model_idx) + ".block";
-                if (!load_snake_alpha(tmap, bpref + ".0.alpha", in_ch, data_offset, mapped.get(), fp,
-                                      blk.snake_alpha, blk.snake_inv_alpha, evict_metas, err)) {
-                    if (fp) std::fclose(fp);
-                    cleanup_gguf();
-                    return false;
-                }
-
-                // CausalTransposeConv1d(in_ch -> out_ch, k = 2*stride, stride = stride)
-                const int32_t k = 2 * stride;
-                blk.upsample.in_ch = in_ch;
-                blk.upsample.out_ch = out_ch;
-                blk.upsample.kernel = k;
-                blk.upsample.stride = stride;
-                blk.upsample.dilation = 1;
-                blk.upsample.depthwise = false;
-
-                std::vector<float> raw_tw;
-                if (!fold_weight_norm(tmap, bpref + ".1", in_ch, out_ch, k, data_offset, mapped.get(), fp,
-                                      raw_tw, &blk.upsample.host_bias, evict_metas, err)) {
-                    if (fp) std::fclose(fp);
-                    cleanup_gguf();
-                    return false;
-                }
-                // Reorder PyTorch [in_ch, out_ch, k] -> GGML W_gemm [in_ch, k * out_ch]
-                // row = ki * out_ch + oc, col = ic -> Y_col[t, ki * out_ch + oc] has oc fastest!
-                std::vector<float> tgemm_w(static_cast<size_t>(k) * out_ch * in_ch);
-                for (int32_t ki = 0; ki < k; ++ki) {
-                    for (int32_t oc = 0; oc < out_ch; ++oc) {
-                        const size_t row = static_cast<size_t>(ki) * out_ch + oc;
-                        for (int32_t ic = 0; ic < in_ch; ++ic) {
-                            const size_t src_idx = (static_cast<size_t>(ic) * out_ch + oc) * k + ki;
-                            tgemm_w[row * in_ch + ic] = raw_tw[src_idx];
-                        }
-                    }
-                }
-                pending_vae.push_back(PendingVaeTensor{
-                    &blk.upsample.w_gemm,
-                    in_ch,
-                    static_cast<int64_t>(k) * out_ch,
-                    vae_gemm_type,
-                    std::move(tgemm_w),
-                });
-
-                blk.res_units.resize(3);
-                for (int r = 0; r < 3; ++r) {
-                    auto & ru = blk.res_units[static_cast<size_t>(r)];
-                    const std::string rpref = bpref + "." + std::to_string(r + 2) + ".block";
-                    const int32_t d = dilations[r];
-                    const int32_t pad = ((7 - 1) * d) / 2 * 2;
-                    if (!load_snake_alpha(tmap, rpref + ".0.alpha", out_ch, data_offset, mapped.get(), fp,
-                                          ru.alpha1, ru.inv_alpha1, evict_metas, err) ||
-                        !make_dw_conv1d(ru.conv1, rpref + ".1", out_ch, 7, d, pad) ||
-                        !load_snake_alpha(tmap, rpref + ".2.alpha", out_ch, data_offset, mapped.get(), fp,
-                                          ru.alpha2, ru.inv_alpha2, evict_metas, err) ||
-                        !make_conv1d_gemm(ru.conv2, rpref + ".3", out_ch, out_ch, 1, 1, 1, 0)) {
-                        if (fp) std::fclose(fp);
-                        cleanup_gguf();
-                        return false;
-                    }
-                }
-            }
-
-            const int32_t final_dim = vcfg.decoder_dim >> n_dec_blocks; // 32
-            const std::string final_snake_name =
-                "audiovae_weights/decoder.model." + std::to_string(n_dec_blocks + 2) + ".alpha";
-            const std::string final_conv_name =
-                "audiovae_weights/decoder.model." + std::to_string(n_dec_blocks + 3);
-            if (!load_snake_alpha(tmap, final_snake_name, final_dim, data_offset, mapped.get(), fp,
-                                  out_vae_weights.dec_final_alpha, out_vae_weights.dec_final_inv_alpha,
-                                  evict_metas, err)) {
-                if (fp) std::fclose(fp);
-                cleanup_gguf();
-                return false;
-            }
-            out_vae_weights.dec_final_conv.in_ch = final_dim;
-            out_vae_weights.dec_final_conv.out_ch = 1;
-            out_vae_weights.dec_final_conv.kernel = 7;
-            out_vae_weights.dec_final_conv.stride = 1;
-            out_vae_weights.dec_final_conv.dilation = 1;
-            out_vae_weights.dec_final_conv.pad_left = 6;
-            // Store final_conv [1, 32, 7] transposed to [7, 32] on host for ultra-fast SIMD dot product
-            std::vector<float> raw_final;
-            if (!fold_weight_norm(tmap, final_conv_name, 1, final_dim, 7, data_offset, mapped.get(), fp,
-                                  raw_final, &out_vae_weights.dec_final_conv.host_bias, evict_metas, err)) {
-                if (fp) std::fclose(fp);
-                cleanup_gguf();
-                return false;
-            }
-            out_vae_weights.dec_final_conv.host_dw_weight.resize(static_cast<size_t>(7) * final_dim);
-            for (int32_t ki = 0; ki < 7; ++ki) {
-                for (int32_t ic = 0; ic < final_dim; ++ic) {
-                    out_vae_weights.dec_final_conv.host_dw_weight[static_cast<size_t>(ki) * final_dim + ic] =
-                        raw_final[static_cast<size_t>(ic) * 7 + ki];
-                }
-            }
-
-            out_vae_weights.decoder_loaded = true;
-        }
-
-        // Allocate GGML tensors for AudioVAE GEMM weights
-        const size_t vae_ctx_sz = (pending_vae.size() + 4) * ggml_tensor_overhead();
-        struct ggml_init_params vae_init_p = { vae_ctx_sz, nullptr, true };
-        out_vae_weights.ctx = ggml_init(vae_init_p);
-        if (!out_vae_weights.ctx) {
-            if (fp) std::fclose(fp);
-            cleanup_gguf();
-            err = "Failed to initialize GGML context for AudioVAE";
-            return false;
-        }
-
-        for (auto & pv : pending_vae) {
-            *pv.dst_ptr = ggml_new_tensor_2d(out_vae_weights.ctx, pv.type, pv.ne0, pv.ne1);
-        }
-
-        out_vae_weights.buffer = ggml_backend_alloc_ctx_tensors(out_vae_weights.ctx, backend);
-        if (!out_vae_weights.buffer) {
-            if (fp) std::fclose(fp);
-            cleanup_gguf();
-            err = "Failed to allocate AudioVAE backend buffer";
-            return false;
-        }
-        ggml_backend_buffer_set_usage(out_vae_weights.buffer, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
-
-        std::vector<ggml_fp16_t> f16_tmp;
-        for (const auto & pv : pending_vae) {
-            struct ggml_tensor * t = *pv.dst_ptr;
-            const int64_t n = pv.ne0 * pv.ne1;
-            if (pv.type == GGML_TYPE_F16) {
-                f16_tmp.resize(static_cast<size_t>(n));
-                ggml_fp32_to_fp16_row(pv.f32_data.data(), f16_tmp.data(), n);
-                ggml_backend_tensor_set(t, f16_tmp.data(), 0, static_cast<size_t>(n) * sizeof(ggml_fp16_t));
-            } else {
-                ggml_backend_tensor_set(t, pv.f32_data.data(), 0, static_cast<size_t>(n) * sizeof(float));
-            }
-        }
-    }
-
     if (encoder_only) {
-        if (mapped) {
-            for (const auto & m : evict_metas) {
-                mapped->advise_dontneed(data_offset + m.offset, m.size);
-            }
-        }
+        const bool enc_ok = load_audiovae_encoder_from_tmap(
+            tmap, out_cfg.vae, data_offset, mapped.get(), fp, backend, out_vae_weights, err);
         if (fp) std::fclose(fp);
         cleanup_gguf();
-        return true;
+        if (enc_ok) {
+            fail_guard.committed = true;
+        }
+        return enc_ok;
+    }
+
+    if (!load_audiovae_decoder_from_tmap(
+            tmap, out_cfg.vae, data_offset, mapped.get(), fp, backend, out_vae_weights, err)) {
+        if (fp) std::fclose(fp);
+        cleanup_gguf();
+        return false;
     }
 
     // =========================================================================
-    // Part 2: Load Transformer, Projections, FSQ, Stop Head (fused + repacked + mmap)
+    // Part 2: Load Transformer, Projections, FSQ, Stop Head (zero-copy mmap on Android)
     // =========================================================================
     const bool enable_fused = fused_weights_enabled();
     const int32_t n_total_layers =
@@ -918,9 +1358,10 @@ bool load_voxcpm2_gguf(
         return false;
     }
 
-    // Map GGUF data region zero-copy for untouched weights (embed_tokens, etc.)
+    // Map GGUF data region zero-copy for untouched weights (embed_tokens, unfused transformer weights)
     ggml_backend_buffer_t mmap_buf = nullptr;
-    if (is_cpu_backend && mapped) {
+    if (is_cpu_backend && mapped &&
+        (reinterpret_cast<uintptr_t>(mapped->mutable_data() + data_offset) % 32) == 0) {
         mmap_buf = ggml_backend_dev_buffer_from_host_ptr(
             device,
             mapped->mutable_data() + data_offset,
@@ -1351,13 +1792,15 @@ bool load_voxcpm2_gguf(
 
     std::vector<std::pair<struct ggml_tensor *, const TensorLoadSource *>> load_vec;
     load_vec.reserve(load_map.size());
+    size_t total_copy_bytes = 0;
     for (const auto & kv : load_map) {
         if (!zero_copy_set.count(kv.first)) {
             load_vec.emplace_back(kv.first, &kv.second);
+            total_copy_bytes += ggml_nbytes(kv.first);
         }
     }
 
-    const size_t n_workers = mapped
+    const size_t n_workers = (mapped && total_copy_bytes >= (size_t{32} << 20))
         ? std::min<size_t>({
               static_cast<size_t>(std::max<int32_t>(1, qwen3_tts::get_cpu_thread_count())),
               size_t{8},
@@ -1415,13 +1858,6 @@ bool load_voxcpm2_gguf(
         }
     }
 
-    // Evict AudioVAE source pages now that folded weights live in AudioVAE buffers
-    if (mapped) {
-        for (const auto & m : evict_metas) {
-            mapped->advise_dontneed(data_offset + m.offset, m.size);
-        }
-    }
-
     // Upload LongRoPE short_factor arrays & zero buffer
     auto upload_rope_factors = [&](TransformerWeights & tw, const MiniCPM4Config & mcfg) {
         if (tw.rope_short_factors) {
@@ -1441,6 +1877,7 @@ bool load_voxcpm2_gguf(
 
     if (fp) std::fclose(fp);
     cleanup_gguf();
+    fail_guard.committed = true;
     return true;
 }
 

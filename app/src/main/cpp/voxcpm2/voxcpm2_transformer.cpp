@@ -319,14 +319,12 @@ struct VoxCPM2TransformerEngine::Impl {
 
     FsqOpParams fsq_params{9.0f};
 
-    // Persistent dynamic allocators & compute_meta buffers (zero per-step heap allocs)
+    // Persistent dynamic allocator & compute_meta buffers (prefill allocators are transient)
     ggml_gallocr_t step_galloc = nullptr;
     std::vector<uint8_t> step_meta;
 
-    ggml_gallocr_t prefill_galloc = nullptr;
     std::vector<uint8_t> prefill_meta;
 
-    ggml_gallocr_t locenc_galloc = nullptr;
     std::vector<uint8_t> locenc_meta;
 
     // Cached LocDiT CFM Supergraph (built once per (n_timesteps, use_cfg))
@@ -485,9 +483,9 @@ struct VoxCPM2TransformerEngine::Impl {
         }
 
         // Build unrolled LocDiT CFM supergraph
-        const int32_t max_nodes = std::max<int32_t>(4096, n_active * 320 + 256);
+        const int32_t max_nodes = std::max<int32_t>(4096, n_active * 384 + 256);
         cfm_cache.meta.resize(
-            static_cast<size_t>(max_nodes + 128) * ggml_tensor_overhead() +
+            static_cast<size_t>(max_nodes + 256) * ggml_tensor_overhead() +
             ggml_graph_overhead_custom(max_nodes, false));
         struct ggml_init_params gp = { cfm_cache.meta.size(), cfm_cache.meta.data(), true };
         cfm_cache.ctx = ggml_init(gp);
@@ -620,8 +618,6 @@ void VoxCPM2TransformerEngine::reset() {
     if (!impl_) return;
     impl_->cfm_cache.free_all();
     if (impl_->step_galloc) { ggml_gallocr_free(impl_->step_galloc); impl_->step_galloc = nullptr; }
-    if (impl_->prefill_galloc) { ggml_gallocr_free(impl_->prefill_galloc); impl_->prefill_galloc = nullptr; }
-    if (impl_->locenc_galloc) { ggml_gallocr_free(impl_->locenc_galloc); impl_->locenc_galloc = nullptr; }
     free_kv_cache_block(impl_->tslm_cache);
     free_kv_cache_block(impl_->ralm_cache);
     free_voxcpm2_model_weights(impl_->weights);
@@ -641,11 +637,9 @@ bool VoxCPM2TransformerEngine::init(
     impl_->fsq_params.scale = static_cast<float>(cfg.fsq_scale);
 
     impl_->step_galloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
-    impl_->prefill_galloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
-    impl_->locenc_galloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
 
-    if (!impl_->step_galloc || !impl_->prefill_galloc || !impl_->locenc_galloc) {
-        err = "Failed to initialize GGML allocators for VoxCPM2";
+    if (!impl_->step_galloc) {
+        err = "Failed to initialize GGML allocator for VoxCPM2";
         reset();
         return false;
     }
@@ -809,7 +803,9 @@ bool VoxCPM2TransformerEngine::run_prefill(
         ggml_set_output(lm_emb);
         ggml_build_forward_expand(lg, lm_emb);
 
-        if (!ggml_gallocr_alloc_graph(impl_->locenc_galloc, lg)) {
+        ggml_gallocr_t locenc_galloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(impl_->backend));
+        if (!locenc_galloc || !ggml_gallocr_alloc_graph(locenc_galloc, lg)) {
+            if (locenc_galloc) ggml_gallocr_free(locenc_galloc);
             ggml_free(lc);
             err = "Failed to allocate LocEnc prefill batch graph";
             return false;
@@ -817,6 +813,7 @@ bool VoxCPM2TransformerEngine::run_prefill(
         ggml_backend_tensor_set(inp_patches, audio_patches.data(), 0, audio_patches.size() * sizeof(float));
         ggml_backend_tensor_set(inp_pos5, impl_->pos_5_host.data(), 0, 5 * sizeof(int32_t));
         if (ggml_backend_graph_compute(impl_->backend, lg) != GGML_STATUS_SUCCESS) {
+            ggml_gallocr_free(locenc_galloc);
             ggml_free(lc);
             err = "Failed to compute LocEnc prefill batch graph";
             return false;
@@ -824,6 +821,7 @@ bool VoxCPM2TransformerEngine::run_prefill(
 
         std::vector<float> audio_emb_flat(static_cast<size_t>(n_audio_slots) * lm_h);
         ggml_backend_tensor_get(lm_emb, audio_emb_flat.data(), 0, audio_emb_flat.size() * sizeof(float));
+        ggml_gallocr_free(locenc_galloc);
         ggml_free(lc);
 
         int32_t a_idx = 0;
@@ -948,7 +946,9 @@ bool VoxCPM2TransformerEngine::run_prefill(
     ggml_set_output(stop_logits);
     ggml_build_forward_expand(pg, stop_logits);
 
-    if (!ggml_gallocr_alloc_graph(impl_->prefill_galloc, pg)) {
+    ggml_gallocr_t prefill_galloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(impl_->backend));
+    if (!prefill_galloc || !ggml_gallocr_alloc_graph(prefill_galloc, pg)) {
+        if (prefill_galloc) ggml_gallocr_free(prefill_galloc);
         ggml_free(pc);
         err = "Failed to allocate prefill graph";
         return false;
@@ -995,6 +995,7 @@ bool VoxCPM2TransformerEngine::run_prefill(
     }
 
     if (ggml_backend_graph_compute(impl_->backend, pg) != GGML_STATUS_SUCCESS) {
+        ggml_gallocr_free(prefill_galloc);
         ggml_free(pc);
         err = "Failed to compute VoxCPM2 prefill graph";
         return false;
@@ -1010,6 +1011,7 @@ bool VoxCPM2TransformerEngine::run_prefill(
     impl_->tslm_cache.n_used = T_pre;
     impl_->ralm_cache.n_used = T_pre;
 
+    ggml_gallocr_free(prefill_galloc);
     ggml_free(pc);
     return true;
 }

@@ -52,6 +52,14 @@ class ModelsCatalogTest {
                 assertEquals(quant, preset.quantization)
             }
         }
+
+        // Cross-engine tier switches must land on mobile-safe defaults (never carry Q8/BF16 from Qwen3 into VoxCPM2 2B)
+        assertEquals(ModelPreset.VOXCPM2_Q4, ModelPreset.forTierSwitch(ModelPreset.FAST_06B_Q8, ModelSizeTier.VOXCPM2_2B))
+        assertEquals(ModelPreset.VOXCPM2_Q4, ModelPreset.forTierSwitch(ModelPreset.FULL_17B_BF16, ModelSizeTier.VOXCPM2_2B))
+        assertEquals(ModelPreset.FAST_06B_Q8, ModelPreset.forTierSwitch(ModelPreset.VOXCPM2_Q4, ModelSizeTier.SIZE_06B))
+        assertEquals(ModelPreset.FULL_17B_Q4, ModelPreset.forTierSwitch(ModelPreset.VOXCPM2_Q4, ModelSizeTier.SIZE_17B))
+        // Same-engine tier switches preserve compatible precision
+        assertEquals(ModelPreset.FULL_17B_Q8, ModelPreset.forTierSwitch(ModelPreset.FAST_06B_Q8, ModelSizeTier.SIZE_17B))
     }
 
     @Test
