@@ -59,6 +59,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.github.ultrapg.voicemobile.data.AppSettings
 import io.github.ultrapg.voicemobile.data.DownloadProgress
+import io.github.ultrapg.voicemobile.data.ModelEngine
 import io.github.ultrapg.voicemobile.data.ModelFileSpec
 import io.github.ultrapg.voicemobile.data.ModelPreset
 import io.github.ultrapg.voicemobile.data.ModelQuantization
@@ -73,8 +74,9 @@ import kotlin.math.roundToInt
 
 private enum class CatalogFilter(val label: String) {
     ACTIVE("Active Set"),
-    SIZE_06B("0.6B (8)"),
-    SIZE_17B("1.7B (12)"),
+    VOXCPM2("VoxCPM2 (7)"),
+    SIZE_06B("Qwen3 0.6B (8)"),
+    SIZE_17B("Qwen3 1.7B (12)"),
     CODEC("12Hz Codec (4)"),
     ALL("All Models")
 }
@@ -118,8 +120,14 @@ fun EngineScreen(
     val activeDesignFile = settings.effectiveTalkerFileName(SynthesisMode.DESIGN)
     val activeCodecFile = settings.effectiveCodecFileName()
 
-    val activeRoleFiles = remember(activeSpeakFile, activeCloneFile, activeDesignFile, activeCodecFile) {
-        listOf(activeCodecFile, activeSpeakFile, activeCloneFile, activeDesignFile).distinct()
+    val activeRoleFiles = remember(settings.isVoxCpm2Active, activeSpeakFile, activeCloneFile, activeDesignFile, activeCodecFile) {
+        if (settings.isVoxCpm2Active) {
+            listOf(activeSpeakFile)
+        } else {
+            listOf(activeCodecFile, activeSpeakFile, activeCloneFile, activeDesignFile)
+                .filter { it.isNotBlank() }
+                .distinct()
+        }
     }
     val missingActiveFiles = remember(activeRoleFiles, installedNames) {
         activeRoleFiles.filterNot { it in installedNames }
@@ -141,11 +149,16 @@ fun EngineScreen(
             CatalogFilter.ACTIVE -> activeRoleFiles.map { name ->
                 allCatalogAndCustomSpecs.firstOrNull { it.fileName == name } ?: ModelsCatalog.specFor(name)
             }
+            CatalogFilter.VOXCPM2 -> allCatalogAndCustomSpecs.filter { it.engine == ModelEngine.VOXCPM2 }
             CatalogFilter.SIZE_06B -> allCatalogAndCustomSpecs.filter { it.sizeTier == ModelSizeTier.SIZE_06B }
             CatalogFilter.SIZE_17B -> allCatalogAndCustomSpecs.filter { it.sizeTier == ModelSizeTier.SIZE_17B }
             CatalogFilter.CODEC -> allCatalogAndCustomSpecs.filter { it.role == ModelRole.CODEC }
             CatalogFilter.ALL -> allCatalogAndCustomSpecs
         }
+    }
+
+    val engineQuantizations = remember(settings.activeEngine) {
+        ModelQuantization.forEngine(settings.activeEngine)
     }
 
     Column(
@@ -167,7 +180,7 @@ fun EngineScreen(
                     style = MaterialTheme.typography.headlineMedium
                 )
                 Text(
-                    text = "Qwen3-TTS 0.6B & 1.7B GGUF Hub · ARM64 SIMD CPU",
+                    text = "Qwen3-TTS (0.6B / 1.7B) & VoxCPM2 2B GGUF Hub · ARM64 CPU",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -177,7 +190,7 @@ fun EngineScreen(
             }
         }
 
-        // 1. Qwen3-TTS 0.6B vs 1.7B Selector & Active Preset Card
+        // 1. Engine & Model Preset Selector (Qwen3 0.6B | Qwen3 1.7B | VoxCPM2 2B)
         Surface(
             shape = RoundedCornerShape(24.dp),
             color = MaterialTheme.colorScheme.surfaceContainerLow,
@@ -195,9 +208,9 @@ fun EngineScreen(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
-                        Text("Qwen3-TTS Model Selection", style = MaterialTheme.typography.titleMedium)
+                        Text("TTS Model Selection", style = MaterialTheme.typography.titleMedium)
                         Text(
-                            text = "Pick 0.6B or 1.7B and quantization across all synthesis modes",
+                            text = "Switch between Qwen3-TTS 0.6B, Qwen3-TTS 1.7B, and VoxCPM2 2B (48 kHz)",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -209,7 +222,7 @@ fun EngineScreen(
                     }
                 }
 
-                // 0.6B | 1.7B Segmented Control
+                // 0.6B | 1.7B | VoxCPM2 Segmented Control
                 SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
                     ModelSizeTier.entries.forEachIndexed { idx, tier ->
                         SegmentedButton(
@@ -217,17 +230,17 @@ fun EngineScreen(
                             onClick = { onSelectSizeTier(tier) },
                             shape = SegmentedButtonDefaults.itemShape(idx, ModelSizeTier.entries.size)
                         ) {
-                            Text(tier.label)
+                            Text(tier.shortLabel, maxLines = 1)
                         }
                     }
                 }
 
-                // Quantization Chips: Q4_K_M | Q8_0 | BF16 | F32
+                // Quantization Chips for Active Engine
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    ModelQuantization.entries.forEach { quant ->
+                    engineQuantizations.forEach { quant ->
                         val matchingPreset = ModelPreset.forSizeAndQuant(settings.preset.sizeTier, quant)
                         FilterChip(
                             selected = settings.preset == matchingPreset && !settings.hasCustomModelOverrides,
@@ -255,10 +268,14 @@ fun EngineScreen(
                             .padding(horizontal = 14.dp, vertical = 10.dp),
                         verticalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
-                        ActiveRoleLine("Speak", activeSpeakFile, activeSpeakFile in installedNames)
-                        ActiveRoleLine("Clone / Base", activeCloneFile, activeCloneFile in installedNames)
-                        ActiveRoleLine("Voice Design", activeDesignFile, activeDesignFile in installedNames)
-                        ActiveRoleLine("12Hz Codec", activeCodecFile, activeCodecFile in installedNames)
+                        if (settings.isVoxCpm2Active) {
+                            ActiveRoleLine("VoxCPM2 2B (48 kHz)", activeSpeakFile, activeSpeakFile in installedNames)
+                        } else {
+                            ActiveRoleLine("Speak", activeSpeakFile, activeSpeakFile in installedNames)
+                            ActiveRoleLine("Clone / Base", activeCloneFile, activeCloneFile in installedNames)
+                            ActiveRoleLine("Voice Design", activeDesignFile, activeDesignFile in installedNames)
+                            ActiveRoleLine("12Hz Codec", activeCodecFile, activeCodecFile in installedNames)
+                        }
                     }
                 }
 
@@ -276,7 +293,7 @@ fun EngineScreen(
             }
         }
 
-        // 2. Complete Qwen3-TTS GGUF Catalog (All 24 Official Models + Custom Imports)
+        // 2. Complete Qwen3-TTS & VoxCPM2 GGUF Catalog (All 31 Official Models + Custom Imports)
         Surface(
             shape = RoundedCornerShape(24.dp),
             color = MaterialTheme.colorScheme.surfaceContainerLow,
@@ -294,7 +311,7 @@ fun EngineScreen(
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
-                        Text("All Qwen3-TTS GGUF Models", style = MaterialTheme.typography.titleMedium)
+                        Text("All TTS GGUF Models", style = MaterialTheme.typography.titleMedium)
                         val gbUsed = storageBytes.toFloat() / (1024f * 1024f * 1024f)
                         Text(
                             text = String.format(
@@ -342,10 +359,11 @@ fun EngineScreen(
 
                 visibleSpecs.forEach { spec ->
                     val isSelectedForRole = when (spec.role) {
-                        ModelRole.SPEAK -> activeSpeakFile == spec.fileName
-                        ModelRole.CLONE -> activeCloneFile == spec.fileName
-                        ModelRole.DESIGN -> activeDesignFile == spec.fileName
-                        ModelRole.CODEC -> activeCodecFile == spec.fileName
+                        ModelRole.VOXCPM2_UNIFIED -> settings.isVoxCpm2Active && activeSpeakFile == spec.fileName
+                        ModelRole.SPEAK -> !settings.isVoxCpm2Active && activeSpeakFile == spec.fileName
+                        ModelRole.CLONE -> !settings.isVoxCpm2Active && activeCloneFile == spec.fileName
+                        ModelRole.DESIGN -> !settings.isVoxCpm2Active && activeDesignFile == spec.fileName
+                        ModelRole.CODEC -> !settings.isVoxCpm2Active && activeCodecFile == spec.fileName
                     }
                     val isOfficial = spec.fileName in officialNames
 

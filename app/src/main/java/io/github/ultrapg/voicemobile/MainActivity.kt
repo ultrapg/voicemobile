@@ -248,8 +248,11 @@ private fun VoiceMobileRoot(viewModel: VoiceViewModel) {
                     onUpdateStylePrompt = viewModel::updateStylePrompt,
                     onSetCloneSourceKind = viewModel::setCloneSourceKind,
                     onImportCloneAudio = viewModel::importCloneReferenceAudio,
+                    onImportClonePromptAudio = viewModel::importClonePromptAudio,
+                    onClearClonePromptAudio = viewModel::clearClonePromptAudio,
                     onApplyMicToClone = viewModel::applyMicRecordingToClone,
                     onUpdateCloneTranscript = viewModel::updateCloneTranscript,
+                    onUpdateCloneStylePrompt = viewModel::updateCloneStylePrompt,
                     onSelectCloneProfile = viewModel::selectCloneProfile,
                     onToggleSaveCloneProfile = viewModel::toggleSaveCloneAsProfile,
                     onUpdateSaveCloneProfileName = viewModel::updateSaveCloneProfileName,
@@ -295,6 +298,7 @@ private fun VoiceMobileRoot(viewModel: VoiceViewModel) {
                 )
 
                 AppTab.VOICES -> VoicesScreen(
+                    activeEngine = settings.activeEngine,
                     profiles = profiles,
                     clips = clips,
                     playbackState = playbackState,
@@ -303,9 +307,11 @@ private fun VoiceMobileRoot(viewModel: VoiceViewModel) {
                     micState = micState,
                     tempRefDir = viewModel.tempRefDir,
                     onDecodeAudioUri = viewModel::prepareReferenceAudioUri,
-                    onExtractProfile = { name, ref, transcript, fullIcl, done ->
+                    onExtractProfile = { name, engine, ref, prompt, transcript, fullIcl, useBinaryVcp2, done ->
                         ensureForegroundNotifReady()
-                        viewModel.extractStandaloneVoiceProfile(name, ref, transcript, fullIcl, done)
+                        viewModel.extractStandaloneVoiceProfile(
+                            name, engine, ref, prompt, transcript, fullIcl, useBinaryVcp2, done
+                        )
                     },
                     onImportProfileUri = viewModel::importVoiceProfile,
                     onUseProfileInClone = viewModel::useProfileInCloneStudio,
@@ -316,13 +322,19 @@ private fun VoiceMobileRoot(viewModel: VoiceViewModel) {
                         viewModel.deleteVoiceProfile(prof.id)
                     },
                     onExportProfile = { prof ->
-                        val ext = if (prof.isFullIcl) "json" else "bin"
+                        val ext = java.io.File(prof.filePath).extension.ifBlank {
+                            if (prof.isFullIcl) "json" else "bin"
+                        }
                         val safeName = prof.name.replace(Regex("[^A-Za-z0-9_-]"), "_").ifBlank { "profile" }
                         pendingExport = PendingExportRequest(prof.filePath, "$safeName.$ext", "application/octet-stream")
                         saveProfileLauncher.launch("$safeName.$ext")
                     },
                     onShareProfile = { prof ->
-                        val mime = if (prof.isFullIcl) "application/json" else "application/octet-stream"
+                        val mime = if (prof.filePath.endsWith(".json", ignoreCase = true)) {
+                            "application/json"
+                        } else {
+                            "application/octet-stream"
+                        }
                         viewModel.createShareIntent(prof.filePath, mime, prof.name)?.let {
                             context.startActivity(it)
                         }

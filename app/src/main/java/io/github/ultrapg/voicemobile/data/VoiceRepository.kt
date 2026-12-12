@@ -10,16 +10,20 @@ import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.io.File
 import java.io.FileOutputStream
+import java.io.RandomAccessFile
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 
 @Serializable
 data class VoiceProfileItem(
     val id: String,
     val name: String,
     val filePath: String,
-    val isFullIcl: Boolean, // true = .json (ECAPA + 12Hz speech codes), false = .bin (ECAPA speaker embedding)
+    val isFullIcl: Boolean, // Qwen3: true=.json Full-ICL; VoxCPM2: true=continuation patches present
     val referenceTranscript: String = "",
     val createdAtMs: Long,
-    val sizeBytes: Long
+    val sizeBytes: Long,
+    val engineId: String = "qwen3_tts"
 )
 
 @Serializable
@@ -63,22 +67,26 @@ class VoiceRepository(private val context: Context) {
         val valid = indexed.filter { File(it.filePath).exists() }.toMutableList()
         val knownPaths = valid.map { it.filePath }.toSet()
 
-        // Discover any manually placed .json / .bin profile files
+        // Discover any manually placed .vcp2 / .json / .bin profile files
         profilesDir.listFiles().orEmpty()
             .filter {
                 it.isFile &&
                     !it.name.startsWith("_") &&
-                    (it.extension.equals("json", ignoreCase = true) || it.extension.equals("bin", ignoreCase = true)) &&
+                    (it.extension.equals("vcp2", ignoreCase = true) ||
+                        it.extension.equals("json", ignoreCase = true) ||
+                        it.extension.equals("bin", ignoreCase = true)) &&
                     it.absolutePath !in knownPaths
             }
             .forEach { file ->
+                val (engId, hasIcl) = detectProfileEngineAndIcl(file)
                 valid += VoiceProfileItem(
                     id = file.nameWithoutExtension,
                     name = file.nameWithoutExtension.replace('_', ' '),
                     filePath = file.absolutePath,
-                    isFullIcl = file.extension.equals("json", ignoreCase = true),
+                    isFullIcl = hasIcl,
                     createdAtMs = file.lastModified(),
-                    sizeBytes = file.length()
+                    sizeBytes = file.length(),
+                    engineId = engId
                 )
             }
 
@@ -110,12 +118,19 @@ class VoiceRepository(private val context: Context) {
     suspend fun importProfileUri(uri: Uri): Result<VoiceProfileItem> = withContext(Dispatchers.IO) {
         runCatching {
             val rawName = queryDisplayName(uri) ?: "voice_profile.json"
+            val isVcp2 = rawName.endsWith(".vcp2", ignoreCase = true)
             val isJson = rawName.endsWith(".json", ignoreCase = true)
             val isBin = rawName.endsWith(".bin", ignoreCase = true)
-            require(isJson || isBin) { "Voice profile must be a .json (Full-ICL) or .bin (Embedding) file" }
+            require(isVcp2 || isJson || isBin) {
+                "Voice profile must be a .vcp2 (VoxCPM2), .json (ICL), or .bin (Embedding) file"
+            }
 
             val id = "prof_${System.currentTimeMillis()}"
-            val ext = if (isJson) "json" else "bin"
+            val ext = when {
+                isVcp2 -> "vcp2"
+                isJson -> "json"
+                else -> "bin"
+            }
             val dest = File(profilesDir, "$id.$ext")
             context.contentResolver.openInputStream(uri)?.use { input ->
                 FileOutputStream(dest).use { out ->
@@ -123,20 +138,59 @@ class VoiceRepository(private val context: Context) {
                 }
             } ?: error("Cannot read selected profile file")
 
-            require(dest.length() >= 64L) { "Selected profile file is empty or invalid" }
+            require(dest.length() >= 36L) { "Selected profile file is empty or invalid" }
 
+            val (detectedEngine, detectedIcl) = detectProfileEngineAndIcl(dest)
             val item = VoiceProfileItem(
                 id = id,
                 name = rawName.substringBeforeLast('.').replace('_', ' ').ifBlank { "Imported Voice" },
                 filePath = dest.absolutePath,
-                isFullIcl = isJson,
+                isFullIcl = detectedIcl,
                 createdAtMs = System.currentTimeMillis(),
-                sizeBytes = dest.length()
+                sizeBytes = dest.length(),
+                engineId = detectedEngine
             )
             saveProfileEntry(item)
             item
         }
     }
+
+    fun detectProfileEngineAndIcl(file: File): Pair<String, Boolean> = runCatching {
+        if (file.extension.equals("vcp2", ignoreCase = true)) {
+            RandomAccessFile(file, "r").use { raf ->
+                if (raf.length() >= 28L) {
+                    val hdr = ByteArray(28)
+                    raf.readFully(hdr)
+                    if (String(hdr, 0, 8, Charsets.US_ASCII) == "VCP2PROF") {
+                        val nPromptPatches = ByteBuffer.wrap(hdr, 24, 4).order(ByteOrder.LITTLE_ENDIAN).int
+                        return@runCatching ModelEngine.VOXCPM2.id to (nPromptPatches > 0)
+                    }
+                }
+            }
+            return@runCatching ModelEngine.VOXCPM2.id to false
+        }
+        if (file.extension.equals("json", ignoreCase = true)) {
+            val prefixBytes = ByteArray(minOf(4096L, file.length()).toInt())
+            RandomAccessFile(file, "r").use { raf -> raf.readFully(prefixBytes) }
+            val prefix = String(prefixBytes, Charsets.UTF_8)
+            if (prefix.contains("VCP2PROF") || prefix.contains("voxcpm2_profile_v1")) {
+                val hasCont = prefix.contains("\"continuation\"") || prefix.contains("\"ref_continuation\"")
+                return@runCatching ModelEngine.VOXCPM2.id to hasCont
+            }
+            return@runCatching ModelEngine.QWEN3_TTS.id to true
+        }
+        RandomAccessFile(file, "r").use { raf ->
+            if (raf.length() >= 28L) {
+                val hdr = ByteArray(28)
+                raf.readFully(hdr)
+                if (String(hdr, 0, 8, Charsets.US_ASCII) == "VCP2PROF") {
+                    val nPromptPatches = ByteBuffer.wrap(hdr, 24, 4).order(ByteOrder.LITTLE_ENDIAN).int
+                    return@runCatching ModelEngine.VOXCPM2.id to (nPromptPatches > 0)
+                }
+            }
+        }
+        ModelEngine.QWEN3_TTS.id to false
+    }.getOrDefault(ModelEngine.QWEN3_TTS.id to file.extension.equals("json", ignoreCase = true))
 
     suspend fun loadClips(): List<GeneratedClipItem> = withContext(Dispatchers.IO) {
         val indexed = runCatching {

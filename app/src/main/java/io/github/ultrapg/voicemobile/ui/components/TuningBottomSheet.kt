@@ -12,16 +12,20 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Slider
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -33,6 +37,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import io.github.ultrapg.voicemobile.data.AppSettings
 import io.github.ultrapg.voicemobile.engine.ChunkMode
@@ -49,6 +54,10 @@ fun TuningBottomSheet(
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var showSamplingAdvanced by remember { mutableStateOf(false) }
+    var seedText by remember(settings.voxCpm2Seed) {
+        mutableStateOf(if (settings.voxCpm2Seed >= 0L) settings.voxCpm2Seed.toString() else "")
+    }
+    val isVoxCpm2 = settings.isVoxCpm2Active
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -75,6 +84,7 @@ fun TuningBottomSheet(
                 )
                 TextButton(
                     onClick = {
+                        seedText = ""
                         onUpdate {
                             it.copy(
                                 language = TtsLanguage.AUTO,
@@ -90,7 +100,13 @@ fun TuningBottomSheet(
                                 topP = 1.0f,
                                 topK = 50,
                                 repetitionPenalty = 1.05f,
-                                maxTokens = 4096
+                                maxTokens = 4096,
+                                voxCpm2CfgScale = 2.0f,
+                                voxCpm2Steps = 10,
+                                voxCpm2Temperature = 1.0f,
+                                voxCpm2Seed = -1L,
+                                voxCpm2RetryBadcase = true,
+                                voxCpm2MaxPatches = 2000
                             )
                         }
                     }
@@ -99,23 +115,47 @@ fun TuningBottomSheet(
                 }
             }
 
-            // 1. Language Selector
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(
-                    text = "Target Language",
-                    style = MaterialTheme.typography.labelLarge,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
+            // 1. Engine-specific Language Info / Selector
+            if (isVoxCpm2) {
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.55f),
+                    modifier = Modifier.fillMaxWidth()
                 ) {
-                    TtsLanguage.entries.forEach { lang ->
-                        FilterChip(
-                            selected = settings.language == lang,
-                            onClick = { onUpdate { it.copy(language = lang) } },
-                            label = { Text(lang.displayName) }
+                    Column(
+                        modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Text(
+                            text = "VoxCPM2 2B · Auto Multilingual (30 Languages @ 48 kHz)",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.onSecondaryContainer
                         )
+                        Text(
+                            text = "Supports English, Chinese (+ dialects), Japanese, Korean, French, German, Spanish, Italian, Portuguese, Russian, Arabic, Hindi, and 18 more languages automatically from input text.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.85f)
+                        )
+                    }
+                }
+            } else {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "Target Language",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        TtsLanguage.entries.forEach { lang ->
+                            FilterChip(
+                                selected = settings.language == lang,
+                                onClick = { onUpdate { it.copy(language = lang) } },
+                                label = { Text(lang.displayName) }
+                            )
+                        }
                     }
                 }
             }
@@ -167,12 +207,16 @@ fun TuningBottomSheet(
             // 3. Streaming & Audio Post-Processing Toggles
             SettingToggleRow(
                 title = "Live Streaming Vocoder",
-                subtitle = "Play 24 kHz audio immediately as codec frames decode",
+                subtitle = if (isVoxCpm2) {
+                    "Play 48 kHz audio immediately as VoxCPM2 patches decode"
+                } else {
+                    "Play 24 kHz audio immediately as codec frames decode"
+                },
                 checked = settings.streamingMode,
                 onCheckedChange = { enabled -> onUpdate { it.copy(streamingMode = enabled) } }
             )
 
-            AnimatedVisibility(visible = settings.streamingMode) {
+            AnimatedVisibility(visible = settings.streamingMode && !isVoxCpm2) {
                 LabeledSliderRow(
                     title = "Streaming Chunk Window",
                     valueText = String.format(Locale.US, "%.2fs", settings.streamChunkSec),
@@ -238,73 +282,158 @@ fun TuningBottomSheet(
 
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
 
-            // 5. Collapsible Autoregressive Sampling Controls
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Column {
-                    Text("Autoregressive Sampling", style = MaterialTheme.typography.titleSmall)
-                    Text(
-                        "Temperature, Top-P, Top-K, Repetition Penalty, Max Tokens",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
+            // 5. Engine-Specific Generation / Diffusion Controls
+            if (isVoxCpm2) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column {
+                        Text("VoxCPM2 2B Diffusion Controls", style = MaterialTheme.typography.titleSmall)
+                        Text(
+                            "CFM Euler steps, CFG-Zero* guidance, noise & seed",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    TextButton(onClick = { showSamplingAdvanced = !showSamplingAdvanced }) {
+                        Text(if (showSamplingAdvanced) "Hide" else "Configure")
+                    }
                 }
-                TextButton(onClick = { showSamplingAdvanced = !showSamplingAdvanced }) {
-                    Text(if (showSamplingAdvanced) "Hide" else "Configure")
-                }
-            }
 
-            AnimatedVisibility(visible = showSamplingAdvanced) {
-                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    LabeledSliderRow(
-                        title = "Temperature",
-                        valueText = String.format(Locale.US, "%.2f", settings.temperature),
-                        value = settings.temperature,
-                        range = 0.0f..1.4f,
-                        onValueChange = { v ->
-                            onUpdate { it.copy(temperature = (v * 20f).roundToInt() / 20f) }
-                        }
-                    )
-                    LabeledSliderRow(
-                        title = "Top-P (Nucleus)",
-                        valueText = String.format(Locale.US, "%.2f", settings.topP),
-                        value = settings.topP,
-                        range = 0.1f..1.0f,
-                        onValueChange = { v ->
-                            onUpdate { it.copy(topP = (v * 20f).roundToInt() / 20f) }
-                        }
-                    )
-                    LabeledSliderRow(
-                        title = "Top-K (0 = disabled)",
-                        valueText = "${settings.topK}",
-                        value = settings.topK.toFloat(),
-                        range = 0f..100f,
-                        onValueChange = { v ->
-                            onUpdate { it.copy(topK = v.roundToInt()) }
-                        }
-                    )
-                    LabeledSliderRow(
-                        title = "Repetition Penalty",
-                        valueText = String.format(Locale.US, "%.2f", settings.repetitionPenalty),
-                        value = settings.repetitionPenalty,
-                        range = 1.0f..1.35f,
-                        onValueChange = { v ->
-                            onUpdate { it.copy(repetitionPenalty = (v * 100f).roundToInt() / 100f) }
-                        }
-                    )
-                    LabeledSliderRow(
-                        title = "Max Codec Frames",
-                        valueText = "${settings.maxTokens}",
-                        value = settings.maxTokens.toFloat(),
-                        range = 512f..8192f,
-                        onValueChange = { v ->
-                            val snapped = ((v / 256f).roundToInt() * 256).coerceIn(512, 8192)
-                            onUpdate { it.copy(maxTokens = snapped) }
-                        }
-                    )
+                AnimatedVisibility(visible = showSamplingAdvanced) {
+                    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        LabeledSliderRow(
+                            title = "CFM Diffusion Steps",
+                            valueText = "${settings.voxCpm2Steps}",
+                            value = settings.voxCpm2Steps.toFloat(),
+                            range = 4f..24f,
+                            onValueChange = { v ->
+                                onUpdate { it.copy(voxCpm2Steps = v.roundToInt().coerceIn(4, 24)) }
+                            }
+                        )
+                        LabeledSliderRow(
+                            title = "CFG Guidance Scale (1.0 = fast unconditional)",
+                            valueText = String.format(Locale.US, "%.2f", settings.voxCpm2CfgScale),
+                            value = settings.voxCpm2CfgScale,
+                            range = 1.0f..4.0f,
+                            onValueChange = { v ->
+                                val snapped = ((v * 10f).roundToInt() / 10f).coerceIn(1.0f, 4.0f)
+                                onUpdate { it.copy(voxCpm2CfgScale = snapped) }
+                            }
+                        )
+                        LabeledSliderRow(
+                            title = "CFM Noise Temperature",
+                            valueText = String.format(Locale.US, "%.2f", settings.voxCpm2Temperature),
+                            value = settings.voxCpm2Temperature,
+                            range = 0.2f..1.5f,
+                            onValueChange = { v ->
+                                val snapped = ((v * 20f).roundToInt() / 20f).coerceIn(0.2f, 1.5f)
+                                onUpdate { it.copy(voxCpm2Temperature = snapped) }
+                            }
+                        )
+                        LabeledSliderRow(
+                            title = "Max Audio Patches",
+                            valueText = "${settings.voxCpm2MaxPatches}",
+                            value = settings.voxCpm2MaxPatches.toFloat(),
+                            range = 200f..4000f,
+                            onValueChange = { v ->
+                                val snapped = ((v / 100f).roundToInt() * 100).coerceIn(200, 4000)
+                                onUpdate { it.copy(voxCpm2MaxPatches = snapped) }
+                            }
+                        )
+                        SettingToggleRow(
+                            title = "Auto-Retry Badcase",
+                            subtitle = "Automatically retry with a fresh seed if output length anomalously spikes",
+                            checked = settings.voxCpm2RetryBadcase,
+                            onCheckedChange = { enabled -> onUpdate { it.copy(voxCpm2RetryBadcase = enabled) } }
+                        )
+                        OutlinedTextField(
+                            value = seedText,
+                            onValueChange = { raw ->
+                                val filtered = raw.filter { it.isDigit() }.take(12)
+                                seedText = filtered
+                                val parsed = filtered.toLongOrNull() ?: -1L
+                                onUpdate { it.copy(voxCpm2Seed = parsed) }
+                            },
+                            label = { Text("RNG Seed (Optional)") },
+                            placeholder = { Text("Blank for random seed (-1)") },
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                            singleLine = true,
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                }
+            } else {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column {
+                        Text("Autoregressive Sampling", style = MaterialTheme.typography.titleSmall)
+                        Text(
+                            "Temperature, Top-P, Top-K, Repetition Penalty, Max Tokens",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    TextButton(onClick = { showSamplingAdvanced = !showSamplingAdvanced }) {
+                        Text(if (showSamplingAdvanced) "Hide" else "Configure")
+                    }
+                }
+
+                AnimatedVisibility(visible = showSamplingAdvanced) {
+                    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        LabeledSliderRow(
+                            title = "Temperature",
+                            valueText = String.format(Locale.US, "%.2f", settings.temperature),
+                            value = settings.temperature,
+                            range = 0.0f..1.4f,
+                            onValueChange = { v ->
+                                onUpdate { it.copy(temperature = (v * 20f).roundToInt() / 20f) }
+                            }
+                        )
+                        LabeledSliderRow(
+                            title = "Top-P (Nucleus)",
+                            valueText = String.format(Locale.US, "%.2f", settings.topP),
+                            value = settings.topP,
+                            range = 0.1f..1.0f,
+                            onValueChange = { v ->
+                                onUpdate { it.copy(topP = (v * 20f).roundToInt() / 20f) }
+                            }
+                        )
+                        LabeledSliderRow(
+                            title = "Top-K (0 = disabled)",
+                            valueText = "${settings.topK}",
+                            value = settings.topK.toFloat(),
+                            range = 0f..100f,
+                            onValueChange = { v ->
+                                onUpdate { it.copy(topK = v.roundToInt()) }
+                            }
+                        )
+                        LabeledSliderRow(
+                            title = "Repetition Penalty",
+                            valueText = String.format(Locale.US, "%.2f", settings.repetitionPenalty),
+                            value = settings.repetitionPenalty,
+                            range = 1.0f..1.35f,
+                            onValueChange = { v ->
+                                onUpdate { it.copy(repetitionPenalty = (v * 100f).roundToInt() / 100f) }
+                            }
+                        )
+                        LabeledSliderRow(
+                            title = "Max Codec Frames",
+                            valueText = "${settings.maxTokens}",
+                            value = settings.maxTokens.toFloat(),
+                            range = 512f..8192f,
+                            onValueChange = { v ->
+                                val snapped = ((v / 256f).roundToInt() * 256).coerceIn(512, 8192)
+                                onUpdate { it.copy(maxTokens = snapped) }
+                            }
+                        )
+                    }
                 }
             }
 

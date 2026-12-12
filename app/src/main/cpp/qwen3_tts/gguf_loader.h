@@ -9,8 +9,34 @@
 #include <vector>
 #include <memory>
 #include <cstdint>
+#include <cstddef>
 
 namespace qwen3_tts {
+
+// Read-only memory-mapped file for zero-copy GGUF tensor loading and MADV_DONTNEED eviction.
+class MappedFile {
+public:
+    MappedFile() = default;
+    ~MappedFile();
+
+    MappedFile(const MappedFile &) = delete;
+    MappedFile & operator=(const MappedFile &) = delete;
+
+    bool open(const std::string & path, std::string & error_msg);
+    void close();
+
+    const uint8_t * data() const { return static_cast<const uint8_t *>(data_); }
+    uint8_t * mutable_data() const { return static_cast<uint8_t *>(data_); }
+    size_t size() const { return size_; }
+    bool is_open() const { return data_ != nullptr && size_ > 0; }
+
+    void advise_dontneed(size_t offset, size_t len) const;
+
+private:
+    void * data_ = nullptr;
+    size_t size_ = 0;
+    int fd_ = -1;
+};
 
 enum class backend_preference {
     auto_select = 0, // ARM64 CPU
@@ -72,6 +98,16 @@ bool load_tensor_data_from_file(
     std::string & error_msg,
     enum ggml_backend_dev_type preferred_backend_type = GGML_BACKEND_DEVICE_TYPE_CPU
 );
+
+// Tensor type conversion & CPU weight repacking helpers (for VoxCPM2 GGUF loading)
+bool convert_tensor_bytes_to_f32(enum ggml_type src_type, const void * src, float * dst, int64_t n_elems);
+bool convert_tensor_bytes_to_f16(enum ggml_type src_type, const void * src, ggml_fp16_t * dst, int64_t n_elems);
+ggml_backend_buffer_type_t get_cpu_repack_buffer_type(ggml_backend_t backend);
+bool can_repack_mul_mat_weight(ggml_backend_dev_t dev,
+                               ggml_backend_buffer_type_t repack_buft,
+                               enum ggml_type type,
+                               int64_t ne0,
+                               int64_t ne1);
 
 // Helper to initialize multi-core ARM64 SIMD CPU backend
 ggml_backend_t init_preferred_backend(const char * component_name, std::string * error_msg);

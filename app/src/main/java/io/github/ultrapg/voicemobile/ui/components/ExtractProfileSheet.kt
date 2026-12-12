@@ -20,11 +20,13 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AudioFile
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
@@ -46,26 +48,39 @@ import androidx.compose.ui.unit.dp
 import io.github.ultrapg.voicemobile.audio.MicRecorder
 import io.github.ultrapg.voicemobile.audio.MicRecordingState
 import io.github.ultrapg.voicemobile.audio.PreparedReferenceAudio
+import io.github.ultrapg.voicemobile.data.ModelEngine
 import java.io.File
 import java.util.Locale
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ExtractProfileSheet(
+    activeEngine: ModelEngine,
     isExtracting: Boolean,
     micRecorder: MicRecorder,
     micState: MicRecordingState,
     tempRefDir: File,
     onDecodeAudioUri: (Uri, (PreparedReferenceAudio) -> Unit) -> Unit,
-    onExtract: (name: String, refAudio: PreparedReferenceAudio, transcript: String, fullIcl: Boolean) -> Unit,
+    onExtract: (
+        name: String,
+        targetEngine: ModelEngine,
+        refAudio: PreparedReferenceAudio,
+        promptAudio: PreparedReferenceAudio?,
+        transcript: String,
+        fullIcl: Boolean,
+        useBinaryVcp2: Boolean
+    ) -> Unit,
     onError: (String) -> Unit,
     onDismiss: () -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var profileName by remember { mutableStateOf("") }
-    var fullIcl by remember { mutableStateOf(true) }
+    var targetEngine by remember { mutableStateOf(activeEngine) }
+    var qwenFullIcl by remember { mutableStateOf(true) }
+    var voxBinaryVcp2 by remember { mutableStateOf(true) }
     var transcript by remember { mutableStateOf("") }
     var preparedRef by remember { mutableStateOf<PreparedReferenceAudio?>(null) }
+    var preparedPrompt by remember { mutableStateOf<PreparedReferenceAudio?>(null) }
     var showMicModal by remember { mutableStateOf(false) }
 
     val audioPicker = rememberLauncherForActivityResult(
@@ -77,6 +92,16 @@ fun ExtractProfileSheet(
                 if (profileName.isBlank()) {
                     profileName = prepared.displayName.substringBeforeLast('.')
                 }
+            }
+        }
+    }
+
+    val promptAudioPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            onDecodeAudioUri(uri) { prepared ->
+                preparedPrompt = prepared
             }
         }
     }
@@ -100,10 +125,27 @@ fun ExtractProfileSheet(
                 style = MaterialTheme.typography.titleLarge
             )
             Text(
-                text = "Extract a reusable voice profile compatible with voicecli (.json Full-ICL or .bin Speaker Embedding).",
+                text = "Extract a reusable voice profile compatible with voicecli (.vcp2, .json, or .bin).",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
+
+            // Target Engine Selector
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text("Target Engine", style = MaterialTheme.typography.titleSmall)
+                SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                    val engines = listOf(ModelEngine.QWEN3_TTS, ModelEngine.VOXCPM2)
+                    engines.forEachIndexed { idx, eng ->
+                        SegmentedButton(
+                            selected = targetEngine == eng,
+                            onClick = { targetEngine = eng },
+                            shape = SegmentedButtonDefaults.itemShape(idx, engines.size)
+                        ) {
+                            Text(eng.label)
+                        }
+                    }
+                }
+            }
 
             OutlinedTextField(
                 value = profileName,
@@ -158,7 +200,7 @@ fun ExtractProfileSheet(
                         )
                         Spacer(Modifier.width(10.dp))
                         Text(
-                            text = "${ref.displayName} · ${String.format(Locale.US, "%.1fs", ref.durationSec)} (24 kHz mono)",
+                            text = "${ref.displayName} · ${String.format(Locale.US, "%.1fs", ref.durationSec)}",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSecondaryContainer
                         )
@@ -166,47 +208,122 @@ fun ExtractProfileSheet(
                 }
             }
 
-            // Profile Format: Full-ICL (.json) vs Fast Embedding (.bin)
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text("Profile Architecture", style = MaterialTheme.typography.titleSmall)
-                SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
-                    SegmentedButton(
-                        selected = fullIcl,
-                        onClick = { fullIcl = true },
-                        shape = SegmentedButtonDefaults.itemShape(0, 2)
-                    ) {
-                        Text("Full-ICL (.json)")
+            if (targetEngine == ModelEngine.VOXCPM2) {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("VoxCPM2 Profile Format", style = MaterialTheme.typography.titleSmall)
+                    SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                        SegmentedButton(
+                            selected = voxBinaryVcp2,
+                            onClick = { voxBinaryVcp2 = true },
+                            shape = SegmentedButtonDefaults.itemShape(0, 2)
+                        ) {
+                            Text("Compact (.vcp2)")
+                        }
+                        SegmentedButton(
+                            selected = !voxBinaryVcp2,
+                            onClick = { voxBinaryVcp2 = false },
+                            shape = SegmentedButtonDefaults.itemShape(1, 2)
+                        ) {
+                            Text("Portable (.json)")
+                        }
                     }
-                    SegmentedButton(
-                        selected = !fullIcl,
-                        onClick = { fullIcl = false },
-                        shape = SegmentedButtonDefaults.itemShape(1, 2)
+                    Text(
+                        text = "Encodes 16 kHz reference audio into AudioVAE V2 latent patches. Add a transcript or continuation clip below for Ultimate Continuation cloning.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+
+                // Optional distinct continuation clip for VoxCPM2
+                if (preparedPrompt == null) {
+                    OutlinedButton(
+                        onClick = { promptAudioPicker.launch(arrayOf("audio/*")) },
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.fillMaxWidth()
                     ) {
-                        Text("Fast Embed (.bin)")
+                        Icon(Icons.Rounded.AudioFile, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text("Optional Continuation Clip")
+                    }
+                } else {
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainer,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(
+                                text = "Continuation: ${preparedPrompt!!.displayName} (${String.format(Locale.US, "%.1fs", preparedPrompt!!.durationSec)})",
+                                style = MaterialTheme.typography.bodySmall,
+                                modifier = Modifier.weight(1f)
+                            )
+                            IconButton(
+                                onClick = { preparedPrompt = null },
+                                modifier = Modifier.size(28.dp)
+                            ) {
+                                Icon(Icons.Rounded.Close, contentDescription = "Remove continuation clip", modifier = Modifier.size(16.dp))
+                            }
+                        }
                     }
                 }
-                Text(
-                    text = if (fullIcl) {
-                        "Stores ECAPA speaker embedding + 12Hz speech codes + transcript for highest acoustic fidelity."
-                    } else {
-                        "Stores compact ECAPA speaker embedding (~4–8 KB) for ultra-fast zero-transcript cloning."
-                    },
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
 
-            AnimatedVisibility(visible = fullIcl) {
                 OutlinedTextField(
                     value = transcript,
                     onValueChange = { transcript = it },
-                    label = { Text("Reference Audio Transcript") },
-                    placeholder = { Text("Exact words spoken in the reference audio clip…") },
+                    label = { Text("Reference / Prompt Transcript (Optional)") },
+                    placeholder = { Text("Leave blank for reference cloning, or enter transcript for Ultimate cloning…") },
                     minLines = 2,
                     maxLines = 4,
                     shape = RoundedCornerShape(16.dp),
                     modifier = Modifier.fillMaxWidth()
                 )
+            } else {
+                // Qwen3-TTS Profile Format: Full-ICL (.json) vs Fast Embedding (.bin)
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("Profile Architecture", style = MaterialTheme.typography.titleSmall)
+                    SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                        SegmentedButton(
+                            selected = qwenFullIcl,
+                            onClick = { qwenFullIcl = true },
+                            shape = SegmentedButtonDefaults.itemShape(0, 2)
+                        ) {
+                            Text("Full-ICL (.json)")
+                        }
+                        SegmentedButton(
+                            selected = !qwenFullIcl,
+                            onClick = { qwenFullIcl = false },
+                            shape = SegmentedButtonDefaults.itemShape(1, 2)
+                        ) {
+                            Text("Fast Embed (.bin)")
+                        }
+                    }
+                    Text(
+                        text = if (qwenFullIcl) {
+                            "Stores ECAPA speaker embedding + 12Hz speech codes + transcript for highest acoustic fidelity."
+                        } else {
+                            "Stores compact ECAPA speaker embedding (~4–8 KB) for ultra-fast zero-transcript cloning."
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+
+                AnimatedVisibility(visible = qwenFullIcl) {
+                    OutlinedTextField(
+                        value = transcript,
+                        onValueChange = { transcript = it },
+                        label = { Text("Reference Audio Transcript") },
+                        placeholder = { Text("Exact words spoken in the reference audio clip…") },
+                        minLines = 2,
+                        maxLines = 4,
+                        shape = RoundedCornerShape(16.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
             }
 
             Button(
@@ -216,11 +333,19 @@ fun ExtractProfileSheet(
                         onError("Record or import a reference voice sample first")
                         return@Button
                     }
-                    if (fullIcl && transcript.isBlank()) {
+                    if (targetEngine == ModelEngine.QWEN3_TTS && qwenFullIcl && transcript.isBlank()) {
                         onError("Enter the reference transcript for Full-ICL (.json), or switch to Fast Embed (.bin)")
                         return@Button
                     }
-                    onExtract(profileName, ref, transcript, fullIcl)
+                    onExtract(
+                        profileName,
+                        targetEngine,
+                        ref,
+                        if (targetEngine == ModelEngine.VOXCPM2) preparedPrompt else null,
+                        transcript,
+                        qwenFullIcl,
+                        voxBinaryVcp2
+                    )
                 },
                 enabled = !isExtracting,
                 shape = RoundedCornerShape(16.dp),

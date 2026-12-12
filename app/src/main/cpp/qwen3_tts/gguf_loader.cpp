@@ -1,13 +1,18 @@
 #include "gguf_loader.h"
 #include "ggml-cpu.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fcntl.h>
 #include <fstream>
 #include <mutex>
+#include <sys/mman.h>
+#include <sys/stat.h>
 #include <thread>
+#include <unistd.h>
 
 #ifdef __ANDROID__
 #include <android/log.h>
@@ -19,6 +24,71 @@
 #endif
 
 namespace qwen3_tts {
+
+MappedFile::~MappedFile() {
+    close();
+}
+
+bool MappedFile::open(const std::string & path, std::string & error_msg) {
+    close();
+
+    int fd = ::open(path.c_str(), O_RDONLY);
+    if (fd < 0) {
+        error_msg = "Failed to open file for mmap: " + path;
+        return false;
+    }
+    struct stat st = {};
+    if (fstat(fd, &st) != 0 || st.st_size <= 0) {
+        ::close(fd);
+        error_msg = "Failed to stat file for mmap: " + path;
+        return false;
+    }
+    const size_t map_sz = static_cast<size_t>(st.st_size);
+    void * mapped = ::mmap(nullptr, map_sz, PROT_READ, MAP_SHARED, fd, 0);
+    ::close(fd);
+    if (mapped == MAP_FAILED) {
+        error_msg = "Failed to mmap file: " + path;
+        return false;
+    }
+    data_ = mapped;
+    size_ = map_sz;
+    return true;
+}
+
+void MappedFile::close() {
+    if (data_ && size_ > 0) {
+        ::munmap(data_, size_);
+    }
+    data_ = nullptr;
+    size_ = 0;
+    if (fd_ >= 0) {
+        ::close(fd_);
+        fd_ = -1;
+    }
+}
+
+void MappedFile::advise_dontneed(size_t offset, size_t len) const {
+#ifdef MADV_DONTNEED
+    if (!data_ || size_ == 0 || len == 0 || offset >= size_) {
+        return;
+    }
+    static const size_t page_size = []() -> size_t {
+        const long ps = sysconf(_SC_PAGESIZE);
+        return ps > 0 ? static_cast<size_t>(ps) : 4096;
+    }();
+    const size_t clamped_end = std::min(size_, offset + len);
+    const size_t start_page = (offset + page_size - 1) & ~(page_size - 1);
+    const size_t end_page = clamped_end & ~(page_size - 1);
+    if (end_page > start_page) {
+        ::madvise(static_cast<uint8_t *>(data_) + start_page,
+                  end_page - start_page,
+                  MADV_DONTNEED);
+    }
+#else
+    (void) offset;
+    (void) len;
+#endif
+}
 
 namespace {
 
@@ -496,6 +566,135 @@ bool load_tensor_data_from_file(
     }
 
     return true;
+}
+
+bool convert_tensor_bytes_to_f32(enum ggml_type src_type, const void * src, float * dst, int64_t n_elems) {
+    if (n_elems <= 0) return true;
+    if (!src || !dst) return false;
+    if (src_type == GGML_TYPE_F32) {
+        std::memcpy(dst, src, static_cast<size_t>(n_elems) * sizeof(float));
+        return true;
+    }
+    const struct ggml_type_traits * traits = ggml_get_type_traits(src_type);
+    if (!traits || !traits->to_float) {
+        return false;
+    }
+    traits->to_float(src, dst, n_elems);
+    return true;
+}
+
+bool convert_tensor_bytes_to_f16(enum ggml_type src_type, const void * src, ggml_fp16_t * dst, int64_t n_elems) {
+    if (n_elems <= 0) return true;
+    if (!src || !dst) return false;
+    if (src_type == GGML_TYPE_F16) {
+        std::memcpy(dst, src, static_cast<size_t>(n_elems) * sizeof(ggml_fp16_t));
+        return true;
+    }
+    if (src_type == GGML_TYPE_F32) {
+        ggml_fp32_to_fp16_row(static_cast<const float *>(src), dst, n_elems);
+        return true;
+    }
+    if (src_type == GGML_TYPE_BF16) {
+        const ggml_bf16_t * bf = static_cast<const ggml_bf16_t *>(src);
+        constexpr int64_t chunk = 4096;
+        float tmp[chunk];
+        int64_t done = 0;
+        while (done < n_elems) {
+            const int64_t cur = std::min<int64_t>(chunk, n_elems - done);
+            ggml_bf16_to_fp32_row(bf + done, tmp, cur);
+            ggml_fp32_to_fp16_row(tmp, dst + done, cur);
+            done += cur;
+        }
+        return true;
+    }
+    std::vector<float> tmp(static_cast<size_t>(n_elems));
+    if (!convert_tensor_bytes_to_f32(src_type, src, tmp.data(), n_elems)) {
+        return false;
+    }
+    ggml_fp32_to_fp16_row(tmp.data(), dst, n_elems);
+    return true;
+}
+
+ggml_backend_buffer_type_t get_cpu_repack_buffer_type(ggml_backend_t backend) {
+    if (!backend) return nullptr;
+    const char * disable_env = std::getenv("VOICECLI_DISABLE_REPACK");
+    if (disable_env && disable_env[0] != '\0' && disable_env[0] != '0') {
+        return nullptr;
+    }
+    ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+    if (!dev || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU) {
+        return nullptr;
+    }
+    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+    if (!reg) return nullptr;
+
+    auto get_extra_bufts = reinterpret_cast<ggml_backend_dev_get_extra_bufts_t>(
+        ggml_backend_reg_get_proc_address(reg, "ggml_backend_dev_get_extra_bufts"));
+    if (!get_extra_bufts) return nullptr;
+
+    ggml_backend_buffer_type_t * bufts = get_extra_bufts(dev);
+    if (!bufts) return nullptr;
+    for (size_t i = 0; bufts[i] != nullptr; ++i) {
+        const char * name = ggml_backend_buft_name(bufts[i]);
+        if (name && std::strncmp(name, "CPU_REPACK", 10) == 0) {
+            return bufts[i];
+        }
+    }
+    return nullptr;
+}
+
+bool can_repack_mul_mat_weight(ggml_backend_dev_t dev,
+                               ggml_backend_buffer_type_t repack_buft,
+                               enum ggml_type type,
+                               int64_t ne0,
+                               int64_t ne1) {
+    if (!dev || !repack_buft || ne0 <= 0 || ne1 <= 0) {
+        return false;
+    }
+    const int64_t blck = ggml_blck_size(type);
+    if (blck <= 0 || (ne0 % blck) != 0) {
+        return false;
+    }
+
+    static std::mutex s_probe_mutex;
+    static ggml_backend_buffer_type_t s_cached_buft = nullptr;
+    static ggml_backend_buffer_t s_dummy_buf = nullptr;
+
+    std::lock_guard<std::mutex> lock(s_probe_mutex);
+    if (s_cached_buft != repack_buft || !s_dummy_buf) {
+        if (s_dummy_buf) {
+            ggml_backend_buffer_free(s_dummy_buf);
+            s_dummy_buf = nullptr;
+        }
+        s_dummy_buf = ggml_backend_buft_alloc_buffer(repack_buft, 64);
+        s_cached_buft = repack_buft;
+    }
+    if (!s_dummy_buf) {
+        return false;
+    }
+
+    uint8_t meta_buf[4096];
+    struct ggml_init_params params = {
+        /*.mem_size   =*/ sizeof(meta_buf),
+        /*.mem_buffer =*/ meta_buf,
+        /*.no_alloc   =*/ true,
+    };
+    struct ggml_context * probe_ctx = ggml_init(params);
+    if (!probe_ctx) {
+        return false;
+    }
+
+    struct ggml_tensor * w = ggml_new_tensor_2d(probe_ctx, type, ne0, ne1);
+    struct ggml_tensor * x = ggml_new_tensor_2d(probe_ctx, GGML_TYPE_F32, ne0, 1);
+    struct ggml_tensor * op = (w && x) ? ggml_mul_mat(probe_ctx, w, x) : nullptr;
+    bool supported = false;
+    if (op) {
+        w->buffer = s_dummy_buf;
+        supported = ggml_backend_dev_supports_op(dev, op);
+        w->buffer = nullptr;
+    }
+    ggml_free(probe_ctx);
+    return supported;
 }
 
 void free_ggml_resources(struct ggml_context * ctx, ggml_backend_buffer_t buffer) {

@@ -23,6 +23,7 @@ data class PlaybackState(
     val activeTitle: String = "",
     val isPlaying: Boolean = false,
     val isLiveStreaming: Boolean = false,
+    val streamSampleRate: Int = 24000,
     val positionMs: Int = 0,
     val durationMs: Int = 0
 ) {
@@ -135,6 +136,7 @@ class AudioPlayerManager(private val scope: CoroutineScope) {
             activeTitle = "Live Streaming Vocoder",
             isPlaying = true,
             isLiveStreaming = true,
+            streamSampleRate = sampleRate.coerceAtLeast(8000),
             positionMs = 0,
             durationMs = 0
         )
@@ -202,6 +204,7 @@ class AudioPlayerManager(private val scope: CoroutineScope) {
                         activeTitle = "Live Streaming Vocoder",
                         isPlaying = true,
                         isLiveStreaming = true,
+                        streamSampleRate = trackSr,
                         positionMs = playedMs,
                         durationMs = bufferedMs
                     )
@@ -224,6 +227,7 @@ class AudioPlayerManager(private val scope: CoroutineScope) {
                             activeTitle = "Live Streaming Vocoder",
                             isPlaying = true,
                             isLiveStreaming = true,
+                            streamSampleRate = trackSr,
                             positionMs = playedMs,
                             durationMs = bufferedMs.toInt()
                         )

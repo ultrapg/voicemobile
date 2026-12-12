@@ -16,6 +16,7 @@ import io.github.ultrapg.voicemobile.data.AppSettings
 import io.github.ultrapg.voicemobile.data.DownloadProgress
 import io.github.ultrapg.voicemobile.data.GeneratedClipItem
 import io.github.ultrapg.voicemobile.data.ModelDownloadManager
+import io.github.ultrapg.voicemobile.data.ModelEngine
 import io.github.ultrapg.voicemobile.data.ModelPreset
 import io.github.ultrapg.voicemobile.data.ModelQuantization
 import io.github.ultrapg.voicemobile.data.ModelSizeTier
@@ -62,6 +63,7 @@ enum class CloneSourceKind {
 
 data class ActiveSynthesisState(
     val isRunning: Boolean = false,
+    val isVoxCpm2: Boolean = false,
     val statusText: String = "",
     val chunkIndex: Int = 0,
     val totalChunks: Int = 1,
@@ -73,8 +75,10 @@ data class StudioDraftState(
     val inputText: String = "Welcome to Voice Mobile. Everything runs completely offline on your phone with native ARM64 CPU synthesis.",
     val stylePrompt: String = ModelsCatalog.STYLE_PRESETS.first().second,
     val speakInstruction: String = "",
+    val cloneStylePrompt: String = "",
     val cloneSourceKind: CloneSourceKind = CloneSourceKind.AUDIO_OR_MIC,
     val cloneRefAudio: PreparedReferenceAudio? = null,
+    val clonePromptAudio: PreparedReferenceAudio? = null,
     val cloneRefTranscript: String = "",
     val selectedProfileId: String? = null,
     val saveCloneAsProfile: Boolean = false,
@@ -206,6 +210,10 @@ class VoiceViewModel(application: Application) : AndroidViewModel(application) {
         _draft.update { it.copy(speakInstruction = instruction) }
     }
 
+    fun updateCloneStylePrompt(prompt: String) {
+        _draft.update { it.copy(cloneStylePrompt = prompt) }
+    }
+
     fun setCloneSourceKind(kind: CloneSourceKind) {
         _draft.update { it.copy(cloneSourceKind = kind) }
     }
@@ -233,7 +241,21 @@ class VoiceViewModel(application: Application) : AndroidViewModel(application) {
                 selectedProfileId = profile.id
             )
         }
-        setMode(SynthesisMode.CLONE)
+        viewModelScope.launch {
+            settingsRepo.update { cur ->
+                val needVox = profile.engineId == ModelEngine.VOXCPM2.id
+                val nextPreset = when {
+                    needVox && cur.preset.engine != ModelEngine.VOXCPM2 -> ModelPreset.VOXCPM2_Q4
+                    !needVox && cur.preset.engine == ModelEngine.VOXCPM2 -> ModelPreset.FAST_06B_Q8
+                    else -> cur.preset
+                }
+                cur.copy(
+                    activeMode = SynthesisMode.CLONE,
+                    preset = nextPreset,
+                    customVoxCpm2Model = if (needVox) cur.customVoxCpm2Model else ""
+                )
+            }
+        }
         _currentTab.value = AppTab.STUDIO
     }
 
@@ -263,7 +285,8 @@ class VoiceViewModel(application: Application) : AndroidViewModel(application) {
                     customStyleModel = "",
                     customCloneModel = "",
                     customSpeakModel = "",
-                    customCodecModel = ""
+                    customCodecModel = "",
+                    customVoxCpm2Model = ""
                 )
             }
         }
@@ -278,7 +301,8 @@ class VoiceViewModel(application: Application) : AndroidViewModel(application) {
                     customStyleModel = "",
                     customCloneModel = "",
                     customSpeakModel = "",
-                    customCodecModel = ""
+                    customCodecModel = "",
+                    customVoxCpm2Model = ""
                 )
             }
         }
@@ -292,7 +316,8 @@ class VoiceViewModel(application: Application) : AndroidViewModel(application) {
                     customStyleModel = "",
                     customCloneModel = "",
                     customSpeakModel = "",
-                    customCodecModel = ""
+                    customCodecModel = "",
+                    customVoxCpm2Model = ""
                 )
             }
         }
@@ -305,7 +330,8 @@ class VoiceViewModel(application: Application) : AndroidViewModel(application) {
                     customStyleModel = "",
                     customCloneModel = "",
                     customSpeakModel = "",
-                    customCodecModel = ""
+                    customCodecModel = "",
+                    customVoxCpm2Model = ""
                 )
             }
             postMessage("Using preset models (${settings.value.preset.badge})")
@@ -316,15 +342,40 @@ class VoiceViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             settingsRepo.update { cur ->
                 when (role) {
-                    "style" -> cur.copy(customStyleModel = fileName)
-                    "clone" -> cur.copy(customCloneModel = fileName)
-                    "speak" -> cur.copy(customSpeakModel = fileName)
-                    "codec" -> cur.copy(customCodecModel = fileName)
+                    "voxcpm2" -> cur.copy(
+                        preset = if (cur.preset.engine == ModelEngine.VOXCPM2) cur.preset else ModelPreset.VOXCPM2_Q4,
+                        customVoxCpm2Model = fileName
+                    )
+                    "style" -> cur.copy(
+                        preset = if (cur.preset.engine == ModelEngine.QWEN3_TTS) cur.preset else ModelPreset.FULL_17B_Q4,
+                        customStyleModel = fileName,
+                        customVoxCpm2Model = ""
+                    )
+                    "clone" -> cur.copy(
+                        preset = if (cur.preset.engine == ModelEngine.QWEN3_TTS) cur.preset else {
+                            if (fileName.contains("1.7b", ignoreCase = true)) ModelPreset.FULL_17B_Q4 else ModelPreset.FAST_06B_Q8
+                        },
+                        customCloneModel = fileName,
+                        customVoxCpm2Model = ""
+                    )
+                    "speak" -> cur.copy(
+                        preset = if (cur.preset.engine == ModelEngine.QWEN3_TTS) cur.preset else {
+                            if (fileName.contains("1.7b", ignoreCase = true)) ModelPreset.FULL_17B_Q4 else ModelPreset.FAST_06B_Q8
+                        },
+                        customSpeakModel = fileName,
+                        customVoxCpm2Model = ""
+                    )
+                    "codec" -> cur.copy(
+                        preset = if (cur.preset.engine == ModelEngine.QWEN3_TTS) cur.preset else ModelPreset.FAST_06B_Q8,
+                        customCodecModel = fileName,
+                        customVoxCpm2Model = ""
+                    )
                     else -> cur
                 }
             }
             if (fileName.isNotBlank()) {
                 val roleName = when (role) {
+                    "voxcpm2" -> "VoxCPM2 2B (All Modes)"
                     "style" -> "Voice Design"
                     "clone" -> "Clone / Base"
                     "speak" -> "Speak"
@@ -368,8 +419,24 @@ class VoiceViewModel(application: Application) : AndroidViewModel(application) {
                     cloneSourceKind = CloneSourceKind.AUDIO_OR_MIC
                 )
             }
-            postMessage("Prepared ${prepared.displayName} (${String.format("%.1fs", prepared.durationSec)} · 24kHz WAV)")
+            postMessage("Prepared ${prepared.displayName} (${String.format("%.1fs", prepared.durationSec)})")
         }
+    }
+
+    fun importClonePromptAudio(uri: Uri) {
+        prepareReferenceAudioUri(uri) { prepared ->
+            _draft.update {
+                it.copy(
+                    clonePromptAudio = prepared,
+                    cloneSourceKind = CloneSourceKind.AUDIO_OR_MIC
+                )
+            }
+            postMessage("Prepared continuation clip ${prepared.displayName} (${String.format("%.1fs", prepared.durationSec)})")
+        }
+    }
+
+    fun clearClonePromptAudio() {
+        _draft.update { it.copy(clonePromptAudio = null) }
     }
 
     fun prepareReferenceAudioUri(uri: Uri, onReady: (PreparedReferenceAudio) -> Unit) {
@@ -400,6 +467,9 @@ class VoiceViewModel(application: Application) : AndroidViewModel(application) {
     fun isModelReadyForActiveMode(appSettings: AppSettings, installed: List<File>): Boolean {
         val names = installed.map { it.name }.toSet()
         val talkerReady = appSettings.effectiveTalkerFileName(appSettings.activeMode) in names
+        if (appSettings.isVoxCpm2Active) {
+            return talkerReady
+        }
         val codecFile = ModelsCatalog.resolveInstalledOrPreferredCodec(
             downloadManager.modelsDir,
             appSettings.effectiveCodecFileName(),
@@ -411,13 +481,15 @@ class VoiceViewModel(application: Application) : AndroidViewModel(application) {
     fun missingFilesForActiveMode(appSettings: AppSettings, installed: List<File>): List<String> {
         val names = installed.map { it.name }.toSet()
         val missing = mutableListOf<String>()
-        val codecFile = ModelsCatalog.resolveInstalledOrPreferredCodec(
-            downloadManager.modelsDir,
-            appSettings.effectiveCodecFileName(),
-            allowInstalledFallback = appSettings.customCodecModel.isBlank()
-        )
-        if (codecFile.name !in names) {
-            missing += appSettings.effectiveCodecFileName()
+        if (!appSettings.isVoxCpm2Active) {
+            val codecFile = ModelsCatalog.resolveInstalledOrPreferredCodec(
+                downloadManager.modelsDir,
+                appSettings.effectiveCodecFileName(),
+                allowInstalledFallback = appSettings.customCodecModel.isBlank()
+            )
+            if (codecFile.name !in names) {
+                missing += appSettings.effectiveCodecFileName()
+            }
         }
         val talkerName = appSettings.effectiveTalkerFileName(appSettings.activeMode)
         if (talkerName !in names) {
@@ -530,7 +602,13 @@ class VoiceViewModel(application: Application) : AndroidViewModel(application) {
             downloadManager.importLocalGguf(uri)
                 .onSuccess { file ->
                     refreshModelsInventory()
-                    postMessage("Imported ${file.name}")
+                    val isVox = VoiceEngineBridge.peekIsVoxCpm2(file.absolutePath) ||
+                        ModelsCatalog.isVoxCpm2FileName(file.name)
+                    if (isVox) {
+                        postMessage("Imported VoxCPM2 GGUF: ${file.name}")
+                    } else {
+                        postMessage("Imported GGUF: ${file.name}")
+                    }
                 }
                 .onFailure { err ->
                     postMessage(err.message ?: "Failed to import GGUF file")
@@ -556,17 +634,27 @@ class VoiceViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         // Validate mode-specific inputs before starting
-        if (curSettings.activeMode == SynthesisMode.DESIGN && curDraft.stylePrompt.isBlank()) {
+        if (!curSettings.isVoxCpm2Active && curSettings.activeMode == SynthesisMode.DESIGN && curDraft.stylePrompt.isBlank()) {
             postMessage("Describe the target voice style first")
             return
         }
         val selectedProfile = _profiles.value.firstOrNull { it.id == curDraft.selectedProfileId }
         if (curSettings.activeMode == SynthesisMode.CLONE) {
-            if (curDraft.cloneSourceKind == CloneSourceKind.SAVED_PROFILE && selectedProfile == null) {
-                postMessage("Select a saved Voice Profile or switch to Audio / Mic")
-                return
+            if (curDraft.cloneSourceKind == CloneSourceKind.SAVED_PROFILE) {
+                if (selectedProfile == null) {
+                    postMessage("Select a saved Voice Profile or switch to Audio / Mic")
+                    return
+                }
+                if (selectedProfile.engineId != curSettings.activeEngine.id) {
+                    val targetName = if (selectedProfile.engineId == ModelEngine.VOXCPM2.id) "VoxCPM2" else "Qwen3-TTS"
+                    postMessage("Selected profile is for $targetName — switch model or pick a matching profile")
+                    return
+                }
             }
-            if (curDraft.cloneSourceKind == CloneSourceKind.AUDIO_OR_MIC && curDraft.cloneRefAudio == null) {
+            if (curDraft.cloneSourceKind == CloneSourceKind.AUDIO_OR_MIC &&
+                curDraft.cloneRefAudio == null &&
+                (!curSettings.isVoxCpm2Active || curDraft.clonePromptAudio == null)
+            ) {
                 postMessage("Record or import a 3–10s reference voice sample first")
                 return
             }
@@ -595,12 +683,17 @@ class VoiceViewModel(application: Application) : AndroidViewModel(application) {
         activeSynthJob = viewModelScope.launch {
             val clipId = "clip_${System.currentTimeMillis()}"
             val outWavFile = File(voiceRepo.audioDir, "$clipId.wav")
+            val isVoxCpm2 = curSettings.isVoxCpm2Active
             val talkerFile = File(downloadManager.modelsDir, curSettings.effectiveTalkerFileName(curSettings.activeMode))
-            val codecFile = ModelsCatalog.resolveInstalledOrPreferredCodec(
-                downloadManager.modelsDir,
-                curSettings.effectiveCodecFileName(),
-                allowInstalledFallback = curSettings.customCodecModel.isBlank()
-            )
+            val codecPath = if (isVoxCpm2) {
+                ""
+            } else {
+                ModelsCatalog.resolveInstalledOrPreferredCodec(
+                    downloadManager.modelsDir,
+                    curSettings.effectiveCodecFileName(),
+                    allowInstalledFallback = curSettings.customCodecModel.isBlank()
+                ).absolutePath
+            }
 
             // Optional inline profile save during Clone
             var inlineSaveProfPath: String? = null
@@ -608,65 +701,79 @@ class VoiceViewModel(application: Application) : AndroidViewModel(application) {
             if (curSettings.activeMode == SynthesisMode.CLONE &&
                 curDraft.cloneSourceKind == CloneSourceKind.AUDIO_OR_MIC &&
                 curDraft.saveCloneAsProfile &&
-                curDraft.cloneRefAudio != null
+                (curDraft.cloneRefAudio != null || (isVoxCpm2 && curDraft.clonePromptAudio != null))
             ) {
                 val profId = "prof_${System.currentTimeMillis()}"
-                val isFullIcl = curDraft.cloneRefTranscript.isNotBlank()
-                val ext = if (isFullIcl) "json" else "bin"
+                val isFullIcl = if (isVoxCpm2) {
+                    curDraft.clonePromptAudio != null || curDraft.cloneRefTranscript.isNotBlank()
+                } else {
+                    curDraft.cloneRefTranscript.isNotBlank()
+                }
+                val ext = when {
+                    isVoxCpm2 -> "vcp2"
+                    isFullIcl -> "json"
+                    else -> "bin"
+                }
                 val profFile = File(voiceRepo.profilesDir, "$profId.$ext")
+                val defaultProfName = (curDraft.cloneRefAudio ?: curDraft.clonePromptAudio)?.displayName
+                    ?.substringBeforeLast('.') ?: "Cloned Voice"
                 inlineSaveProfPath = profFile.absolutePath
                 inlineProfItem = VoiceProfileItem(
                     id = profId,
-                    name = curDraft.saveCloneProfileName.trim().ifBlank {
-                        curDraft.cloneRefAudio.displayName.substringBeforeLast('.')
-                    },
+                    name = curDraft.saveCloneProfileName.trim().ifBlank { defaultProfName },
                     filePath = profFile.absolutePath,
                     isFullIcl = isFullIcl,
                     referenceTranscript = curDraft.cloneRefTranscript.trim(),
                     createdAtMs = System.currentTimeMillis(),
-                    sizeBytes = 0L
+                    sizeBytes = 0L,
+                    engineId = curSettings.activeEngine.id
                 )
             }
 
             _synthState.value = ActiveSynthesisState(
                 isRunning = true,
+                isVoxCpm2 = isVoxCpm2,
                 statusText = "Preparing ARM64 CPU pipeline…",
                 chunkIndex = 0,
                 totalChunks = chunks.size,
                 tokensGenerated = 0,
-                maxTokens = curSettings.maxTokens
+                maxTokens = if (isVoxCpm2) curSettings.voxCpm2MaxPatches else curSettings.maxTokens
             )
             SynthesisService.startOrUpdate(
                 appContext,
                 "Voice Mobile Synthesizing",
-                "Running Qwen3-TTS (${curSettings.activeModelSummaryChip()}) on ARM64 CPU",
+                "Running ${curSettings.activeModelSummaryChip()} on ARM64 CPU",
                 isMedia = curSettings.streamingMode
             )
 
             val useLiveStream = curSettings.streamingMode
             if (useLiveStream) {
-                playerManager.startLiveStream(24000)
+                playerManager.startLiveStream(curSettings.activeEngine.sampleRateHz)
             } else {
                 playerManager.stopAll()
             }
 
             try {
                 val req = SynthesisJobRequest(
+                    engine = curSettings.activeEngine,
                     mode = curSettings.activeMode,
                     chunks = chunks,
                     modelDir = downloadManager.modelsDir.absolutePath,
                     talkerModelPath = talkerFile.absolutePath,
-                    tokenizerModelPath = codecFile.absolutePath,
+                    tokenizerModelPath = codecPath,
                     runtimeConfig = curSettings.toRuntimeConfig(),
                     outputWavPath = outWavFile.absolutePath,
                     stylePrompt = when (curSettings.activeMode) {
                         SynthesisMode.DESIGN -> curDraft.stylePrompt
                         SynthesisMode.SPEAK -> if (curSettings.supportsSpeakInstruction) curDraft.speakInstruction else ""
-                        SynthesisMode.CLONE -> ""
+                        SynthesisMode.CLONE -> if (isVoxCpm2) curDraft.cloneStylePrompt else ""
                     },
                     speakerName = curSettings.selectedSpeaker,
                     cloneRefWavPath = if (curDraft.cloneSourceKind == CloneSourceKind.AUDIO_OR_MIC) {
                         curDraft.cloneRefAudio?.wavFile?.absolutePath
+                    } else null,
+                    clonePromptWavPath = if (isVoxCpm2 && curDraft.cloneSourceKind == CloneSourceKind.AUDIO_OR_MIC) {
+                        curDraft.clonePromptAudio?.wavFile?.absolutePath
                     } else null,
                     cloneRefTranscript = curDraft.cloneRefTranscript,
                     cloneProfilePath = if (curDraft.cloneSourceKind == CloneSourceKind.SAVED_PROFILE) {
@@ -682,7 +789,13 @@ class VoiceViewModel(application: Application) : AndroidViewModel(application) {
                     topP = curSettings.topP,
                     topK = curSettings.topK,
                     repetitionPenalty = curSettings.repetitionPenalty,
-                    maxTokens = curSettings.maxTokens
+                    maxTokens = curSettings.maxTokens,
+                    voxCpm2CfgScale = curSettings.voxCpm2CfgScale,
+                    voxCpm2Steps = curSettings.voxCpm2Steps,
+                    voxCpm2Temperature = curSettings.voxCpm2Temperature,
+                    voxCpm2Seed = curSettings.voxCpm2Seed,
+                    voxCpm2RetryBadcase = curSettings.voxCpm2RetryBadcase,
+                    voxCpm2MaxPatches = curSettings.voxCpm2MaxPatches
                 )
 
                 val result = VoiceEngineBridge.runSynthesis(
@@ -732,10 +845,18 @@ class VoiceViewModel(application: Application) : AndroidViewModel(application) {
                     }
 
                     val preview = chunks.first().take(90)
-                    val modeTag = when (curSettings.activeMode) {
-                        SynthesisMode.SPEAK -> "Speak · ${curSettings.selectedSpeaker.replaceFirstChar { it.uppercase() }}"
-                        SynthesisMode.CLONE -> "Clone"
-                        SynthesisMode.DESIGN -> "Voice Design"
+                    val modeTag = if (isVoxCpm2) {
+                        when (curSettings.activeMode) {
+                            SynthesisMode.SPEAK -> "VoxCPM2 · Direct"
+                            SynthesisMode.CLONE -> "VoxCPM2 · Clone"
+                            SynthesisMode.DESIGN -> "VoxCPM2 · Design"
+                        }
+                    } else {
+                        when (curSettings.activeMode) {
+                            SynthesisMode.SPEAK -> "Speak · ${curSettings.selectedSpeaker.replaceFirstChar { it.uppercase() }}"
+                            SynthesisMode.CLONE -> "Clone"
+                            SynthesisMode.DESIGN -> "Voice Design"
+                        }
                     }
                     val clip = GeneratedClipItem(
                         id = clipId,
@@ -791,91 +912,165 @@ class VoiceViewModel(application: Application) : AndroidViewModel(application) {
     // --- Voice Profiles Lab (voicecli profile subcommand) ---
     fun extractStandaloneVoiceProfile(
         name: String,
+        targetEngine: ModelEngine,
         refAudio: PreparedReferenceAudio,
+        promptAudio: PreparedReferenceAudio?,
         refTranscript: String,
         fullIcl: Boolean,
+        useBinaryVcp2: Boolean,
         onComplete: () -> Unit
     ) {
         if (_isExtractingProfile.value) return
         viewModelScope.launch {
             val curSettings = settings.value
-            val baseModelFile = ModelsCatalog.resolveBestBaseModelForProfiles(
-                downloadManager.modelsDir,
-                curSettings.effectiveTalkerFileName(SynthesisMode.CLONE)
-            )
-            val codecFile = ModelsCatalog.resolveInstalledOrPreferredCodec(
-                downloadManager.modelsDir,
-                curSettings.effectiveCodecFileName(),
-                allowInstalledFallback = curSettings.customCodecModel.isBlank()
-            )
-
             val neededDownloads = mutableListOf<String>()
-            if (!ModelsCatalog.isValidGgufFile(baseModelFile)) {
-                neededDownloads += baseModelFile.name
-            }
-            if (fullIcl && !ModelsCatalog.isValidGgufFile(codecFile)) {
-                neededDownloads += curSettings.effectiveCodecFileName()
+
+            if (targetEngine == ModelEngine.VOXCPM2) {
+                val voxModelFile = ModelsCatalog.resolveBestVoxCpm2ModelForProfiles(
+                    downloadManager.modelsDir,
+                    curSettings.effectiveTalkerFileName(SynthesisMode.CLONE)
+                )
+                if (!ModelsCatalog.isValidGgufFile(voxModelFile)) {
+                    neededDownloads += voxModelFile.name
+                }
+            } else {
+                val preferredBase = if (curSettings.isVoxCpm2Active) {
+                    ModelPreset.FAST_06B_Q8.cloneModelFile
+                } else {
+                    curSettings.effectiveTalkerFileName(SynthesisMode.CLONE)
+                }
+                val baseModelFile = ModelsCatalog.resolveBestBaseModelForProfiles(
+                    downloadManager.modelsDir,
+                    preferredBase
+                )
+                val preferredCodec = curSettings.customCodecModel.ifBlank {
+                    ModelPreset.FAST_06B_Q8.codecModelFile
+                }
+                val codecFile = ModelsCatalog.resolveInstalledOrPreferredCodec(
+                    downloadManager.modelsDir,
+                    preferredCodec,
+                    allowInstalledFallback = curSettings.customCodecModel.isBlank()
+                )
+                if (!ModelsCatalog.isValidGgufFile(baseModelFile)) {
+                    neededDownloads += baseModelFile.name
+                }
+                if (fullIcl && !ModelsCatalog.isValidGgufFile(codecFile)) {
+                    neededDownloads += preferredCodec
+                }
             }
 
             if (neededDownloads.isNotEmpty()) {
-                postMessage("Downloading Base encoder model for profile extraction…")
+                postMessage("Downloading model (${neededDownloads.first()}) for profile extraction…")
                 downloadFilesSequential(neededDownloads) {
-                    runProfileExtractionInternal(name, refAudio, refTranscript, fullIcl, onComplete)
+                    runProfileExtractionInternal(
+                        name, targetEngine, refAudio, promptAudio, refTranscript, fullIcl, useBinaryVcp2, onComplete
+                    )
                 }
             } else {
-                runProfileExtractionInternal(name, refAudio, refTranscript, fullIcl, onComplete)
+                runProfileExtractionInternal(
+                    name, targetEngine, refAudio, promptAudio, refTranscript, fullIcl, useBinaryVcp2, onComplete
+                )
             }
         }
     }
 
     private fun runProfileExtractionInternal(
         name: String,
+        targetEngine: ModelEngine,
         refAudio: PreparedReferenceAudio,
+        promptAudio: PreparedReferenceAudio?,
         refTranscript: String,
         fullIcl: Boolean,
+        useBinaryVcp2: Boolean,
         onComplete: () -> Unit
     ) {
         viewModelScope.launch {
             _isExtractingProfile.value = true
             try {
                 val curSettings = settings.value
-                val baseModelFile = ModelsCatalog.resolveBestBaseModelForProfiles(
-                    downloadManager.modelsDir,
-                    curSettings.effectiveTalkerFileName(SynthesisMode.CLONE)
-                )
-                val codecFile = ModelsCatalog.resolveInstalledOrPreferredCodec(
-                    downloadManager.modelsDir,
-                    curSettings.effectiveCodecFileName(),
-                    allowInstalledFallback = curSettings.customCodecModel.isBlank()
-                )
                 val id = "prof_${System.currentTimeMillis()}"
-                val ext = if (fullIcl) "json" else "bin"
-                val outFile = File(voiceRepo.profilesDir, "$id.$ext")
 
-                VoiceEngineBridge.extractVoiceProfile(
-                    context = appContext,
-                    modelDir = downloadManager.modelsDir.absolutePath,
-                    baseTalkerModelPath = baseModelFile.absolutePath,
-                    tokenizerModelPath = codecFile.absolutePath,
-                    refWavPath = refAudio.wavFile.absolutePath,
-                    refTranscript = if (fullIcl) refTranscript else null,
-                    outputProfilePath = outFile.absolutePath,
-                    config = curSettings.toRuntimeConfig()
-                ).onSuccess { savedFile ->
-                    val item = VoiceProfileItem(
-                        id = id,
-                        name = name.trim().ifBlank { "Voice Profile" },
-                        filePath = savedFile.absolutePath,
-                        isFullIcl = fullIcl,
-                        referenceTranscript = if (fullIcl) refTranscript.trim() else "",
-                        createdAtMs = System.currentTimeMillis(),
-                        sizeBytes = savedFile.length()
+                if (targetEngine == ModelEngine.VOXCPM2) {
+                    val voxModelFile = ModelsCatalog.resolveBestVoxCpm2ModelForProfiles(
+                        downloadManager.modelsDir,
+                        curSettings.effectiveTalkerFileName(SynthesisMode.CLONE)
                     )
-                    _profiles.value = voiceRepo.saveProfileEntry(item)
-                    postMessage("Extracted ${if (fullIcl) "Full-ICL (.json)" else "Speaker Embedding (.bin)"} profile")
-                    onComplete()
-                }.onFailure { err ->
-                    reportError(err.message ?: "Failed to extract voice profile")
+                    val ext = if (useBinaryVcp2) "vcp2" else "json"
+                    val outFile = File(voiceRepo.profilesDir, "$id.$ext")
+                    val hasCont = promptAudio != null || refTranscript.isNotBlank()
+
+                    VoiceEngineBridge.extractVoxCpm2VoiceProfile(
+                        context = appContext,
+                        voxCpm2ModelPath = voxModelFile.absolutePath,
+                        refWavPath = refAudio.wavFile.absolutePath,
+                        promptWavPath = promptAudio?.wavFile?.absolutePath,
+                        promptText = refTranscript,
+                        outputProfilePath = outFile.absolutePath,
+                        config = curSettings.toRuntimeConfig()
+                    ).onSuccess { savedFile ->
+                        val item = VoiceProfileItem(
+                            id = id,
+                            name = name.trim().ifBlank { "VoxCPM2 Voice Profile" },
+                            filePath = savedFile.absolutePath,
+                            isFullIcl = hasCont,
+                            referenceTranscript = refTranscript.trim(),
+                            createdAtMs = System.currentTimeMillis(),
+                            sizeBytes = savedFile.length(),
+                            engineId = ModelEngine.VOXCPM2.id
+                        )
+                        _profiles.value = voiceRepo.saveProfileEntry(item)
+                        postMessage("Extracted VoxCPM2 (${ext.uppercase()}) profile")
+                        onComplete()
+                    }.onFailure { err ->
+                        reportError(err.message ?: "Failed to extract VoxCPM2 profile")
+                    }
+                } else {
+                    val preferredBase = if (curSettings.isVoxCpm2Active) {
+                        ModelPreset.FAST_06B_Q8.cloneModelFile
+                    } else {
+                        curSettings.effectiveTalkerFileName(SynthesisMode.CLONE)
+                    }
+                    val baseModelFile = ModelsCatalog.resolveBestBaseModelForProfiles(
+                        downloadManager.modelsDir,
+                        preferredBase
+                    )
+                    val preferredCodec = curSettings.customCodecModel.ifBlank {
+                        ModelPreset.FAST_06B_Q8.codecModelFile
+                    }
+                    val codecFile = ModelsCatalog.resolveInstalledOrPreferredCodec(
+                        downloadManager.modelsDir,
+                        preferredCodec,
+                        allowInstalledFallback = curSettings.customCodecModel.isBlank()
+                    )
+                    val ext = if (fullIcl) "json" else "bin"
+                    val outFile = File(voiceRepo.profilesDir, "$id.$ext")
+
+                    VoiceEngineBridge.extractVoiceProfile(
+                        context = appContext,
+                        modelDir = downloadManager.modelsDir.absolutePath,
+                        baseTalkerModelPath = baseModelFile.absolutePath,
+                        tokenizerModelPath = codecFile.absolutePath,
+                        refWavPath = refAudio.wavFile.absolutePath,
+                        refTranscript = if (fullIcl) refTranscript else null,
+                        outputProfilePath = outFile.absolutePath,
+                        config = curSettings.toRuntimeConfig()
+                    ).onSuccess { savedFile ->
+                        val item = VoiceProfileItem(
+                            id = id,
+                            name = name.trim().ifBlank { "Voice Profile" },
+                            filePath = savedFile.absolutePath,
+                            isFullIcl = fullIcl,
+                            referenceTranscript = if (fullIcl) refTranscript.trim() else "",
+                            createdAtMs = System.currentTimeMillis(),
+                            sizeBytes = savedFile.length(),
+                            engineId = ModelEngine.QWEN3_TTS.id
+                        )
+                        _profiles.value = voiceRepo.saveProfileEntry(item)
+                        postMessage("Extracted ${if (fullIcl) "Full-ICL (.json)" else "Speaker Embedding (.bin)"} profile")
+                        onComplete()
+                    }.onFailure { err ->
+                        reportError(err.message ?: "Failed to extract voice profile")
+                    }
                 }
             } finally {
                 _isExtractingProfile.value = false

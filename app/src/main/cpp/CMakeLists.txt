@@ -52,8 +52,18 @@ set(QWEN3_TTS_SOURCES
     qwen3_tts/tts_transformer.cpp
 )
 
+set(VOXCPM2_SOURCES
+    voxcpm2/voxcpm2_audio_io.cpp
+    voxcpm2/voxcpm2_audiovae.cpp
+    voxcpm2/voxcpm2_c.cpp
+    voxcpm2/voxcpm2_gguf.cpp
+    voxcpm2/voxcpm2_tokenizer.cpp
+    voxcpm2/voxcpm2_transformer.cpp
+)
+
 add_library(voicemobile_jni SHARED
     ${QWEN3_TTS_SOURCES}
+    ${VOXCPM2_SOURCES}
     audio_dsp.cpp
     voicemobile_jni.cpp
 )
@@ -61,6 +71,7 @@ add_library(voicemobile_jni SHARED
 target_include_directories(voicemobile_jni PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}
     ${CMAKE_CURRENT_SOURCE_DIR}/qwen3_tts
+    ${CMAKE_CURRENT_SOURCE_DIR}/voxcpm2
     ${CMAKE_CURRENT_SOURCE_DIR}/ggml_include
 )
 

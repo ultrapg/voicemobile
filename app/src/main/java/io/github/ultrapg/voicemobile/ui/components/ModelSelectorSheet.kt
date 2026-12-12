@@ -8,7 +8,6 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -39,6 +38,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.github.ultrapg.voicemobile.data.AppSettings
+import io.github.ultrapg.voicemobile.data.ModelEngine
 import io.github.ultrapg.voicemobile.data.ModelFileSpec
 import io.github.ultrapg.voicemobile.data.ModelQuantization
 import io.github.ultrapg.voicemobile.data.ModelRole
@@ -61,23 +61,45 @@ fun ModelSelectorSheet(
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val installedNames = remember(installedModels) { installedModels.map { it.name }.toSet() }
+    val isVoxCpm2 = settings.isVoxCpm2Active
+    val activeEngine = settings.activeEngine
 
-    val activeRole = when (settings.activeMode) {
-        SynthesisMode.SPEAK -> ModelRole.SPEAK
-        SynthesisMode.CLONE -> ModelRole.CLONE
-        SynthesisMode.DESIGN -> ModelRole.DESIGN
+    val activeRole = if (isVoxCpm2) {
+        ModelRole.VOXCPM2_UNIFIED
+    } else {
+        when (settings.activeMode) {
+            SynthesisMode.SPEAK -> ModelRole.SPEAK
+            SynthesisMode.CLONE -> ModelRole.CLONE
+            SynthesisMode.DESIGN -> ModelRole.DESIGN
+        }
     }
     val effectiveTalker = settings.effectiveTalkerFileName(settings.activeMode)
     val effectiveTalkerSpec = remember(effectiveTalker) { ModelsCatalog.specFor(effectiveTalker) }
     val activeSizeTier = effectiveTalkerSpec.sizeTier ?: settings.preset.sizeTier
     val activeQuant = effectiveTalkerSpec.quantization ?: settings.preset.quantization
 
-    val modeCatalogModels = remember(settings.activeMode, installedModels) {
-        val official = ModelsCatalog.modelsForMode(settings.activeMode)
+    val engineQuantizations = remember(activeEngine) {
+        ModelQuantization.forEngine(activeEngine)
+    }
+
+    val modeCatalogModels = remember(isVoxCpm2, settings.activeMode, installedModels) {
+        val official = if (isVoxCpm2) {
+            ModelsCatalog.voxCpm2Models()
+        } else {
+            ModelsCatalog.modelsForMode(settings.activeMode)
+        }
         val officialNames = official.map { it.fileName }.toSet()
         val allOfficialNames = ModelsCatalog.ALL_MODELS.map { it.fileName }.toSet()
         val customImported = installedModels
-            .filter { it.name !in allOfficialNames && ModelsCatalog.inferRoleForFile(it.name) != ModelRole.CODEC }
+            .filter { file ->
+                if (file.name in allOfficialNames) return@filter false
+                val inferred = ModelsCatalog.inferRoleForFile(file.name)
+                if (isVoxCpm2) {
+                    inferred == ModelRole.VOXCPM2_UNIFIED
+                } else {
+                    inferred != ModelRole.CODEC && inferred != ModelRole.VOXCPM2_UNIFIED
+                }
+            }
             .map { file ->
                 ModelsCatalog.specFor(file.name).copy(
                     approxSizeMb = (file.length() / (1024L * 1024L)).toInt().coerceAtLeast(1)
@@ -111,11 +133,11 @@ fun ModelSelectorSheet(
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "Qwen3-TTS Models",
+                        text = if (isVoxCpm2) "VoxCPM2 & Qwen3 Models" else "Qwen3-TTS & VoxCPM2 Models",
                         style = MaterialTheme.typography.titleLarge
                     )
                     Text(
-                        text = "Choose 0.6B or 1.7B & quantization for ARM64 CPU",
+                        text = "Pick Qwen3 0.6B, Qwen3 1.7B, or VoxCPM2 2B (48 kHz)",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -126,20 +148,20 @@ fun ModelSelectorSheet(
                         onOpenFullCatalog()
                     }
                 ) {
-                    Text("All 24 Models")
+                    Text("All 31 Models")
                 }
             }
 
-            // 1. Model Size Tier: 0.6B vs 1.7B
+            // 1. Model Family & Size Tier: Qwen3 0.6B | Qwen3 1.7B | VoxCPM2 2B
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
-                    text = "Model Parameter Size",
+                    text = "Engine & Model Size",
                     style = MaterialTheme.typography.labelLarge,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
                 SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
                     ModelSizeTier.entries.forEachIndexed { idx, tier ->
-                        val isSelected = if (settings.activeMode == SynthesisMode.DESIGN && !settings.hasCustomModelOverrides) {
+                        val isSelected = if (!isVoxCpm2 && settings.activeMode == SynthesisMode.DESIGN && !settings.hasCustomModelOverrides) {
                             settings.preset.sizeTier == tier
                         } else {
                             activeSizeTier == tier
@@ -149,13 +171,13 @@ fun ModelSelectorSheet(
                             onClick = { onSelectSizeTier(tier) },
                             shape = SegmentedButtonDefaults.itemShape(idx, ModelSizeTier.entries.size)
                         ) {
-                            Text(tier.label)
+                            Text(tier.shortLabel, maxLines = 1)
                         }
                     }
                 }
                 Text(
-                    text = if (settings.activeMode == SynthesisMode.DESIGN) {
-                        "Note: Qwen3-TTS Voice Design is exclusively a 1.7B architecture; 0.6B presets use 0.6B for Speak & Clone and 1.7B for Voice Design."
+                    text = if (!isVoxCpm2 && settings.activeMode == SynthesisMode.DESIGN) {
+                        "Note: Qwen3-TTS Voice Design uses 1.7B weights; 0.6B presets use 0.6B for Speak & Clone and 1.7B for Design."
                     } else {
                         settings.preset.sizeTier.description
                     },
@@ -186,7 +208,7 @@ fun ModelSelectorSheet(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    ModelQuantization.entries.forEach { quant ->
+                    engineQuantizations.forEach { quant ->
                         FilterChip(
                             selected = activeQuant == quant && !settings.hasCustomModelOverrides,
                             onClick = { onSelectQuantization(quant) },
@@ -198,7 +220,7 @@ fun ModelSelectorSheet(
 
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
 
-            // 3. Individual Talker GGUFs for Active Mode
+            // 3. Individual Talker / Unified GGUFs for Active Engine & Mode
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
                     text = "${activeRole.label} GGUF (${modeCatalogModels.size} available)",
@@ -216,35 +238,37 @@ fun ModelSelectorSheet(
                 }
             }
 
-            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
+            if (!isVoxCpm2) {
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
 
-            // 4. Shared 12Hz Audio Codec GGUFs
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(
-                    text = "12Hz Audio Codec / Vocoder",
-                    style = MaterialTheme.typography.titleSmall
-                )
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    codecModels.forEach { codecSpec ->
-                        val shortName = codecSpec.quantization?.shortTag ?: codecSpec.displayTitle
-                        val isInstalled = codecSpec.fileName in installedNames
-                        FilterChip(
-                            selected = effectiveCodec == codecSpec.fileName,
-                            onClick = { onAssignCustomModel(ModelRole.CODEC.id, codecSpec.fileName) },
-                            leadingIcon = if (isInstalled) {
-                                {
-                                    Icon(
-                                        imageVector = Icons.Rounded.CheckCircle,
-                                        contentDescription = "Installed",
-                                        modifier = Modifier.size(16.dp)
-                                    )
-                                }
-                            } else null,
-                            label = { Text("$shortName (${codecSpec.approxSizeMb} MB)") }
-                        )
+                // 4. Shared 12Hz Audio Codec GGUFs (Qwen3-TTS only)
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "12Hz Audio Codec / Vocoder",
+                        style = MaterialTheme.typography.titleSmall
+                    )
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        codecModels.forEach { codecSpec ->
+                            val shortName = codecSpec.quantization?.shortTag ?: codecSpec.displayTitle
+                            val isInstalled = codecSpec.fileName in installedNames
+                            FilterChip(
+                                selected = effectiveCodec == codecSpec.fileName,
+                                onClick = { onAssignCustomModel(ModelRole.CODEC.id, codecSpec.fileName) },
+                                leadingIcon = if (isInstalled) {
+                                    {
+                                        Icon(
+                                            imageVector = Icons.Rounded.CheckCircle,
+                                            contentDescription = "Installed",
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                    }
+                                } else null,
+                                label = { Text("$shortName (${codecSpec.approxSizeMb} MB)") }
+                            )
+                        }
                     }
                 }
             }

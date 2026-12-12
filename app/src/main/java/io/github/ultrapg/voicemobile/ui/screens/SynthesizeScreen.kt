@@ -80,6 +80,7 @@ import io.github.ultrapg.voicemobile.audio.PreparedReferenceAudio
 import io.github.ultrapg.voicemobile.data.AppSettings
 import io.github.ultrapg.voicemobile.data.DownloadProgress
 import io.github.ultrapg.voicemobile.data.GeneratedClipItem
+import io.github.ultrapg.voicemobile.data.ModelEngine
 import io.github.ultrapg.voicemobile.data.ModelQuantization
 import io.github.ultrapg.voicemobile.data.ModelSizeTier
 import io.github.ultrapg.voicemobile.data.ModelsCatalog
@@ -127,8 +128,11 @@ fun SynthesizeScreen(
     onUpdateStylePrompt: (String) -> Unit,
     onSetCloneSourceKind: (CloneSourceKind) -> Unit,
     onImportCloneAudio: (Uri) -> Unit,
+    onImportClonePromptAudio: (Uri) -> Unit,
+    onClearClonePromptAudio: () -> Unit,
     onApplyMicToClone: (PreparedReferenceAudio) -> Unit,
     onUpdateCloneTranscript: (String) -> Unit,
+    onUpdateCloneStylePrompt: (String) -> Unit,
     onSelectCloneProfile: (String?) -> Unit,
     onToggleSaveCloneProfile: (Boolean) -> Unit,
     onUpdateSaveCloneProfileName: (String) -> Unit,
@@ -171,6 +175,14 @@ fun SynthesizeScreen(
         if (uri != null) onImportCloneAudio(uri)
     }
 
+    val clonePromptAudioPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) onImportClonePromptAudio(uri)
+    }
+
+    val isVoxCpm2 = settings.isVoxCpm2Active
+
     val estimatedChunks = remember(
         draft.inputText,
         settings.cleanMarkdown,
@@ -206,7 +218,11 @@ fun SynthesizeScreen(
                     style = MaterialTheme.typography.headlineMedium
                 )
                 Text(
-                    text = "On-device Qwen3-TTS · ARM64 CPU",
+                    text = if (isVoxCpm2) {
+                        "On-device VoxCPM2 2B · 48 kHz CPU"
+                    } else {
+                        "On-device Qwen3-TTS · 24 kHz CPU"
+                    },
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -251,31 +267,26 @@ fun SynthesizeScreen(
             }
         }
 
-        // Compact Qwen3-TTS Model Bar: 1-tap 0.6B vs 1.7B + Quantization / GGUF Picker
+        // Compact Model Family Bar: 1-tap Qwen3 0.6B | Qwen3 1.7B | VoxCPM2 + Quant / Catalog Picker
         val activeTalkerSpec = remember(settings) {
             ModelsCatalog.specFor(settings.effectiveTalkerFileName(settings.activeMode))
         }
-        val activeTierForChips = if (settings.activeMode == SynthesisMode.DESIGN && !settings.hasCustomModelOverrides) {
+        val activeTierForChips = if (!isVoxCpm2 && settings.activeMode == SynthesisMode.DESIGN && !settings.hasCustomModelOverrides) {
             settings.preset.sizeTier
         } else {
             activeTalkerSpec.sizeTier ?: settings.preset.sizeTier
         }
-        Row(
+        FlowRow(
             modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp)
         ) {
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                ModelSizeTier.entries.forEach { tier ->
-                    FilterChip(
-                        selected = activeTierForChips == tier,
-                        onClick = { onSelectSizeTier(tier) },
-                        label = { Text("Qwen3 ${tier.shortLabel}") }
-                    )
-                }
+            ModelSizeTier.entries.forEach { tier ->
+                FilterChip(
+                    selected = activeTierForChips == tier,
+                    onClick = { onSelectSizeTier(tier) },
+                    label = { Text(tier.shortLabel) }
+                )
             }
 
             AssistChip(
@@ -398,6 +409,7 @@ fun SynthesizeScreen(
             ) {
                 when (settings.activeMode) {
                     SynthesisMode.SPEAK -> SpeakModeSection(
+                        isVoxCpm2 = isVoxCpm2,
                         selectedSpeaker = settings.selectedSpeaker,
                         availableSpeakers = availableSpeakers,
                         speakInstruction = draft.speakInstruction,
@@ -407,15 +419,19 @@ fun SynthesizeScreen(
                     )
 
                     SynthesisMode.CLONE -> CloneModeSection(
+                        isVoxCpm2 = isVoxCpm2,
                         draft = draft,
                         profiles = profiles,
                         playbackState = playbackState,
                         onSetSourceKind = onSetCloneSourceKind,
                         onOpenMic = { showMicSheet = true },
                         onPickAudio = { cloneAudioPicker.launch(arrayOf("audio/*")) },
+                        onPickPromptAudio = { clonePromptAudioPicker.launch(arrayOf("audio/*")) },
+                        onClearPromptAudio = onClearClonePromptAudio,
                         onPickTranscriptFile = { transcriptFilePicker.launch(arrayOf("text/*")) },
                         onPreviewRefAudio = onPreviewRefAudio,
                         onUpdateTranscript = onUpdateCloneTranscript,
+                        onUpdateCloneStylePrompt = onUpdateCloneStylePrompt,
                         onSelectProfile = onSelectCloneProfile,
                         onToggleSaveProfile = onToggleSaveCloneProfile,
                         onUpdateSaveProfileName = onUpdateSaveCloneProfileName,
@@ -423,6 +439,7 @@ fun SynthesizeScreen(
                     )
 
                     SynthesisMode.DESIGN -> DesignModeSection(
+                        isVoxCpm2 = isVoxCpm2,
                         stylePrompt = draft.stylePrompt,
                         onUpdatePrompt = onUpdateStylePrompt
                     )
@@ -435,13 +452,27 @@ fun SynthesizeScreen(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            AssistChip(
-                onClick = { showTuningSheet = true },
-                leadingIcon = {
-                    Icon(Icons.Rounded.Translate, contentDescription = null, modifier = Modifier.size(16.dp))
-                },
-                label = { Text(settings.language.displayName) }
-            )
+            if (isVoxCpm2) {
+                AssistChip(
+                    onClick = { showTuningSheet = true },
+                    leadingIcon = {
+                        Icon(Icons.Rounded.Translate, contentDescription = null, modifier = Modifier.size(16.dp))
+                    },
+                    label = { Text("30 Langs (Auto)") }
+                )
+                AssistChip(
+                    onClick = { showTuningSheet = true },
+                    label = { Text("${settings.voxCpm2Steps} steps · CFG ${String.format(Locale.US, "%.1f", settings.voxCpm2CfgScale)}") }
+                )
+            } else {
+                AssistChip(
+                    onClick = { showTuningSheet = true },
+                    leadingIcon = {
+                        Icon(Icons.Rounded.Translate, contentDescription = null, modifier = Modifier.size(16.dp))
+                    },
+                    label = { Text(settings.language.displayName) }
+                )
+            }
             AssistChip(
                 onClick = { showTuningSheet = true },
                 leadingIcon = {
@@ -626,6 +657,7 @@ private fun CpuStatusPill(
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun SpeakModeSection(
+    isVoxCpm2: Boolean,
     selectedSpeaker: String,
     availableSpeakers: List<String>,
     speakInstruction: String,
@@ -633,6 +665,28 @@ private fun SpeakModeSection(
     onSelectSpeaker: (String) -> Unit,
     onUpdateInstruction: (String) -> Unit
 ) {
+    if (isVoxCpm2) {
+        Text(
+            text = "VoxCPM2 Direct Synthesis (48 kHz)",
+            style = MaterialTheme.typography.titleSmall
+        )
+        Text(
+            text = "Synthesizes expressive speech directly in 30 languages with optional vocal style hints — no fixed speaker selection needed.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        OutlinedTextField(
+            value = speakInstruction,
+            onValueChange = onUpdateInstruction,
+            label = { Text("Vocal / Style Direction (Optional)") },
+            placeholder = { Text("e.g. Warm calm narrator with clear articulation") },
+            singleLine = true,
+            shape = RoundedCornerShape(16.dp),
+            modifier = Modifier.fillMaxWidth()
+        )
+        return
+    }
+
     Text(
         text = "Studio Speaker",
         style = MaterialTheme.typography.titleSmall
@@ -671,15 +725,19 @@ private fun SpeakModeSection(
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 private fun CloneModeSection(
+    isVoxCpm2: Boolean,
     draft: StudioDraftState,
     profiles: List<VoiceProfileItem>,
     playbackState: PlaybackState,
     onSetSourceKind: (CloneSourceKind) -> Unit,
     onOpenMic: () -> Unit,
     onPickAudio: () -> Unit,
+    onPickPromptAudio: () -> Unit,
+    onClearPromptAudio: () -> Unit,
     onPickTranscriptFile: () -> Unit,
     onPreviewRefAudio: (PreparedReferenceAudio) -> Unit,
     onUpdateTranscript: (String) -> Unit,
+    onUpdateCloneStylePrompt: (String) -> Unit,
     onSelectProfile: (String?) -> Unit,
     onToggleSaveProfile: (Boolean) -> Unit,
     onUpdateSaveProfileName: (String) -> Unit,
@@ -764,7 +822,7 @@ private fun CloneModeSection(
                             overflow = TextOverflow.Ellipsis
                         )
                         Text(
-                            text = String.format(Locale.US, "%.1fs · 24 kHz mono WAV ready", ref.durationSec),
+                            text = String.format(Locale.US, "%.1fs · mono WAV ready", ref.durationSec),
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.8f)
                         )
@@ -773,11 +831,68 @@ private fun CloneModeSection(
             }
         }
 
+        if (isVoxCpm2) {
+            if (draft.clonePromptAudio == null) {
+                OutlinedButton(
+                    onClick = onPickPromptAudio,
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Icon(Icons.Rounded.AudioFile, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text("Optional Continuation Clip (Ultimate Cloning)")
+                }
+            } else {
+                val prm = draft.clonePromptAudio
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainer,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = "Continuation: ${prm.displayName} (${String.format(Locale.US, "%.1fs", prm.durationSec)})",
+                            style = MaterialTheme.typography.bodySmall,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        IconButton(
+                            onClick = onClearPromptAudio,
+                            modifier = Modifier.size(28.dp)
+                        ) {
+                            Icon(Icons.Rounded.Close, contentDescription = "Clear continuation clip", modifier = Modifier.size(16.dp))
+                        }
+                    }
+                }
+            }
+        }
+
         OutlinedTextField(
             value = draft.cloneRefTranscript,
             onValueChange = onUpdateTranscript,
-            label = { Text("Reference Transcript (Optional · Full-ICL)") },
-            placeholder = { Text("Leave blank for zero-shot x-vector, or enter transcript for Full-ICL…") },
+            label = {
+                Text(
+                    if (isVoxCpm2) {
+                        "Reference / Prompt Transcript (Optional · Ultimate)"
+                    } else {
+                        "Reference Transcript (Optional · Full-ICL)"
+                    }
+                )
+            },
+            placeholder = {
+                Text(
+                    if (isVoxCpm2) {
+                        "Leave blank for clean reference cloning, or enter transcript for semantic-acoustic continuation…"
+                    } else {
+                        "Leave blank for zero-shot x-vector, or enter transcript for Full-ICL…"
+                    }
+                )
+            },
             trailingIcon = {
                 IconButton(onClick = onPickTranscriptFile) {
                     Icon(
@@ -792,6 +907,18 @@ private fun CloneModeSection(
             shape = RoundedCornerShape(16.dp),
             modifier = Modifier.fillMaxWidth()
         )
+
+        if (isVoxCpm2) {
+            OutlinedTextField(
+                value = draft.cloneStylePrompt,
+                onValueChange = onUpdateCloneStylePrompt,
+                label = { Text("Style / Emotion Direction (Optional · Controllable)") },
+                placeholder = { Text("e.g. Cheerful, expressive, slightly slower") },
+                singleLine = true,
+                shape = RoundedCornerShape(16.dp),
+                modifier = Modifier.fillMaxWidth()
+            )
+        }
 
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -824,7 +951,13 @@ private fun CloneModeSection(
             )
         }
     } else {
-        if (profiles.isEmpty()) {
+        val activeEngineId = if (isVoxCpm2) ModelEngine.VOXCPM2.id else ModelEngine.QWEN3_TTS.id
+        val matchingProfiles = remember(profiles, activeEngineId) {
+            profiles.filter { it.engineId == activeEngineId }
+        }
+        val otherCount = profiles.size - matchingProfiles.size
+
+        if (matchingProfiles.isEmpty()) {
             Surface(
                 shape = RoundedCornerShape(16.dp),
                 color = MaterialTheme.colorScheme.surfaceContainer,
@@ -835,11 +968,20 @@ private fun CloneModeSection(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    Text(
-                        text = "No saved profiles yet",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = if (isVoxCpm2) "No VoxCPM2 profiles yet" else "No Qwen3-TTS profiles yet",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        if (otherCount > 0) {
+                            Text(
+                                text = "$otherCount saved profile(s) belong to the other engine",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
                     TextButton(onClick = onNavigateToVoices) {
                         Text("Create or Import")
                     }
@@ -850,8 +992,12 @@ private fun CloneModeSection(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                profiles.forEach { prof ->
-                    val badge = if (prof.isFullIcl) "ICL" else "EMB"
+                matchingProfiles.forEach { prof ->
+                    val badge = when {
+                        prof.engineId == ModelEngine.VOXCPM2.id -> if (prof.isFullIcl) "ULT" else "REF"
+                        prof.isFullIcl -> "ICL"
+                        else -> "EMB"
+                    }
                     FilterChip(
                         selected = draft.selectedProfileId == prof.id,
                         onClick = { onSelectProfile(prof.id) },
@@ -866,6 +1012,7 @@ private fun CloneModeSection(
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun DesignModeSection(
+    isVoxCpm2: Boolean,
     stylePrompt: String,
     onUpdatePrompt: (String) -> Unit
 ) {
@@ -873,6 +1020,13 @@ private fun DesignModeSection(
         text = "Acoustic Voice Description",
         style = MaterialTheme.typography.titleSmall
     )
+    if (isVoxCpm2) {
+        Text(
+            text = "VoxCPM2 2B Voice Design at 48 kHz (leave description blank for natural neutral baseline).",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+    }
     OutlinedTextField(
         value = stylePrompt,
         onValueChange = onUpdatePrompt,
@@ -1014,7 +1168,9 @@ private fun ActiveSynthesisCard(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
-                    val audioSecEst = synthState.tokensGenerated / 12.5f
+                    val rateDiv = if (synthState.isVoxCpm2) 6.25f else 12.5f
+                    val audioSecEst = synthState.tokensGenerated / rateDiv
+                    val unitLabel = if (synthState.isVoxCpm2) "patches (48 kHz)" else "codec frames"
                     val sub = buildString {
                         if (synthState.totalChunks > 1) {
                             append("Chunk ${synthState.chunkIndex + 1}/${synthState.totalChunks} · ")
@@ -1023,8 +1179,9 @@ private fun ActiveSynthesisCard(
                             append(
                                 String.format(
                                     Locale.US,
-                                    "%d codec frames (~%.1fs audio)",
+                                    "%d %s (~%.1fs audio)",
                                     synthState.tokensGenerated,
+                                    unitLabel,
                                     audioSecEst
                                 )
                             )

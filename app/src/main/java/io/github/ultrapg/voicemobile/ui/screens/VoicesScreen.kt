@@ -60,6 +60,7 @@ import io.github.ultrapg.voicemobile.audio.MicRecordingState
 import io.github.ultrapg.voicemobile.audio.PlaybackState
 import io.github.ultrapg.voicemobile.audio.PreparedReferenceAudio
 import io.github.ultrapg.voicemobile.data.GeneratedClipItem
+import io.github.ultrapg.voicemobile.data.ModelEngine
 import io.github.ultrapg.voicemobile.data.VoiceProfileItem
 import io.github.ultrapg.voicemobile.ui.components.ExtractProfileSheet
 import io.github.ultrapg.voicemobile.ui.components.WaveformScrubberCanvas
@@ -70,6 +71,7 @@ import java.util.Locale
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun VoicesScreen(
+    activeEngine: ModelEngine,
     profiles: List<VoiceProfileItem>,
     clips: List<GeneratedClipItem>,
     playbackState: PlaybackState,
@@ -78,7 +80,7 @@ fun VoicesScreen(
     micState: MicRecordingState,
     tempRefDir: File,
     onDecodeAudioUri: (Uri, (PreparedReferenceAudio) -> Unit) -> Unit,
-    onExtractProfile: (String, PreparedReferenceAudio, String, Boolean, () -> Unit) -> Unit,
+    onExtractProfile: (String, ModelEngine, PreparedReferenceAudio, PreparedReferenceAudio?, String, Boolean, Boolean, () -> Unit) -> Unit,
     onImportProfileUri: (Uri) -> Unit,
     onUseProfileInClone: (VoiceProfileItem) -> Unit,
     onRenameProfile: (VoiceProfileItem, String) -> Unit,
@@ -116,7 +118,7 @@ fun VoicesScreen(
                     style = MaterialTheme.typography.headlineMedium
                 )
                 Text(
-                    text = "Reusable Voice Profiles (.json / .bin) & synthesized WAV clips",
+                    text = "Reusable Voice Profiles (.vcp2 / .json / .bin) & WAV clips",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -168,7 +170,7 @@ fun VoicesScreen(
                     ) {
                         Icon(Icons.Rounded.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(6.dp))
-                        Text("Import .json/.bin")
+                        Text("Import Profile")
                     }
                 }
             }
@@ -177,7 +179,7 @@ fun VoicesScreen(
                 item {
                     EmptyCard(
                         title = "No Voice Profiles Yet",
-                        subtitle = "Create a Full-ICL (.json) or Fast Speaker Embedding (.bin) profile from any 4–10s audio clip, or import an existing profile from desktop voicecli."
+                        subtitle = "Create a VoxCPM2 (.vcp2 / .json) or Qwen3-TTS Full-ICL (.json) / Fast Embed (.bin) profile from any 4–10s audio clip, or import a profile from desktop voicecli."
                     )
                 }
             } else {
@@ -223,13 +225,14 @@ fun VoicesScreen(
 
     if (showCreateProfileSheet) {
         ExtractProfileSheet(
+            activeEngine = activeEngine,
             isExtracting = isExtractingProfile,
             micRecorder = micRecorder,
             micState = micState,
             tempRefDir = tempRefDir,
             onDecodeAudioUri = onDecodeAudioUri,
-            onExtract = { name, ref, transcript, fullIcl ->
-                onExtractProfile(name, ref, transcript, fullIcl) {
+            onExtract = { name, engine, ref, prompt, transcript, fullIcl, useBinaryVcp2 ->
+                onExtractProfile(name, engine, ref, prompt, transcript, fullIcl, useBinaryVcp2) {
                     showCreateProfileSheet = false
                 }
             },
@@ -280,7 +283,14 @@ private fun VoiceProfileCard(
     onDelete: () -> Unit
 ) {
     val kb = (profile.sizeBytes / 1024L).coerceAtLeast(1L)
-    val badge = if (profile.isFullIcl) "Full-ICL · .json" else "Fast Embed · .bin"
+    val badge = when {
+        profile.engineId == ModelEngine.VOXCPM2.id -> {
+            val extLabel = if (profile.filePath.endsWith(".json", ignoreCase = true)) ".json" else ".vcp2"
+            if (profile.isFullIcl) "VoxCPM2 Ultimate · $extLabel" else "VoxCPM2 Ref · $extLabel"
+        }
+        profile.isFullIcl -> "Qwen3 Full-ICL · .json"
+        else -> "Qwen3 Embed · .bin"
+    }
 
     Surface(
         shape = RoundedCornerShape(22.dp),

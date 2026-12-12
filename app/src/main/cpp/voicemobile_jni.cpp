@@ -3,8 +3,11 @@
 #include "audio_dsp.h"
 #include "qwen3_tts/gguf_loader.h"
 #include "qwen3_tts/qwen3_tts.h"
+#include "voxcpm2/voxcpm2_c.h"
 
 #include <algorithm>
+#include <cctype>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -28,6 +31,119 @@ struct EngineWrapper {
     qwen3_tts::Qwen3TTS tts;
     std::string last_error;
 };
+
+struct VoxCpm2Wrapper {
+    voxcpm2_context_t * ctx = nullptr;
+    std::string last_error;
+};
+
+int64_t steady_now_ms() {
+    using clk = std::chrono::steady_clock;
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               clk::now().time_since_epoch())
+        .count();
+}
+
+std::string format_voxcpm2_styled_text(const std::string & style_prompt, const std::string & text) {
+    size_t start = 0;
+    while (start < style_prompt.size() &&
+           std::isspace(static_cast<unsigned char>(style_prompt[start]))) {
+        ++start;
+    }
+    size_t end = style_prompt.size();
+    while (end > start &&
+           std::isspace(static_cast<unsigned char>(style_prompt[end - 1]))) {
+        --end;
+    }
+    if (start >= end) {
+        return text;
+    }
+    const std::string trimmed = style_prompt.substr(start, end - start);
+    if (trimmed.front() == '(' && trimmed.back() == ')') {
+        return trimmed + text;
+    }
+    return "(" + trimmed + ")" + text;
+}
+
+struct VoxCpm2JniCallbackState {
+    JNIEnv * env = nullptr;
+    jobject callback_obj = nullptr;
+    jmethodID mid_on_progress = nullptr;
+    jmethodID mid_on_chunk = nullptr;
+    voicemobile::StreamingSpeedStretcher * stretcher = nullptr;
+    int32_t last_stream_sr = 48000;
+    int64_t t_start_ms = 0;
+    int64_t t_ttfa_ms = -1;
+};
+
+bool emit_voxcpm2_pcm_to_java(
+    VoxCpm2JniCallbackState * st,
+    const float * pcm_ptr,
+    size_t pcm_len,
+    int32_t sr
+) {
+    if (!pcm_ptr || pcm_len == 0) {
+        return true;
+    }
+    if (!st || !st->env || !st->callback_obj || !st->mid_on_chunk) {
+        return true;
+    }
+    if (st->t_ttfa_ms < 0) {
+        st->t_ttfa_ms = std::max<int64_t>(0, steady_now_ms() - st->t_start_ms);
+    }
+    jfloatArray jpcm = st->env->NewFloatArray((jsize) pcm_len);
+    if (!jpcm) return false;
+    st->env->SetFloatArrayRegion(jpcm, 0, (jsize) pcm_len, pcm_ptr);
+    jboolean keep_going = st->env->CallBooleanMethod(
+        st->callback_obj,
+        st->mid_on_chunk,
+        jpcm,
+        (jint) sr
+    );
+    st->env->DeleteLocalRef(jpcm);
+    if (st->env->ExceptionCheck()) {
+        return false;
+    }
+    return keep_going == JNI_TRUE && !qwen3_tts::is_synthesis_cancelled();
+}
+
+void on_voxcpm2_phase_progress(int32_t phase, int32_t current, int32_t total, void * user_data) {
+    auto * st = static_cast<VoxCpm2JniCallbackState *>(user_data);
+    if (!st || !st->env || !st->callback_obj || !st->mid_on_progress) {
+        return;
+    }
+    if (phase == 1 /* GENERATE */ && !st->env->ExceptionCheck()) {
+        const jint max_val = total > 0 ? (jint) total : 0;
+        st->env->CallVoidMethod(st->callback_obj, st->mid_on_progress, (jint) current, max_val);
+    }
+}
+
+int32_t on_voxcpm2_audio_chunk(
+    const float * samples,
+    int32_t n_samples,
+    int32_t sample_rate,
+    void * user_data
+) {
+    auto * st = static_cast<VoxCpm2JniCallbackState *>(user_data);
+    if (!st || qwen3_tts::is_synthesis_cancelled() || (st->env && st->env->ExceptionCheck())) {
+        return 0;
+    }
+    if (!samples || n_samples <= 0) {
+        return 1;
+    }
+    const int32_t sr = sample_rate > 0 ? sample_rate : 48000;
+    st->last_stream_sr = sr;
+    if (st->stretcher) {
+        st->stretcher->ensure_sample_rate(sr);
+        std::vector<float> processed;
+        st->stretcher->process(samples, static_cast<size_t>(n_samples), processed);
+        if (processed.empty()) {
+            return 1;
+        }
+        return emit_voxcpm2_pcm_to_java(st, processed.data(), processed.size(), sr) ? 1 : 0;
+    }
+    return emit_voxcpm2_pcm_to_java(st, samples, static_cast<size_t>(n_samples), sr) ? 1 : 0;
+}
 
 std::string jstring_to_utf8(JNIEnv * env, jstring jstr) {
     if (!jstr) return "";
@@ -606,6 +722,296 @@ Java_io_github_ultrapg_voicemobile_engine_VoiceEngineBridge_nativePostProcessAnd
     if (!out_summary) return nullptr;
     env->SetFloatArrayRegion(out_summary, 0, (jsize) summary.size(), summary.data());
     return out_summary;
+}
+
+// -----------------------------------------------------------------------------
+// VoxCPM2 2B JNI Entry Points
+// -----------------------------------------------------------------------------
+
+JNIEXPORT jboolean JNICALL
+Java_io_github_ultrapg_voicemobile_engine_VoiceEngineBridge_nativePeekIsVoxCpm2(
+    JNIEnv * env,
+    jobject /* thiz */,
+    jstring j_gguf_path
+) {
+    const std::string path = jstring_to_utf8(env, j_gguf_path);
+    if (path.empty()) return JNI_FALSE;
+    return voxcpm2_peek_model_arch(path.c_str()) == 1 ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jlong JNICALL
+Java_io_github_ultrapg_voicemobile_engine_VoiceEngineBridge_nativeVoxCpm2CreateContext(
+    JNIEnv * /* env */,
+    jobject /* thiz */
+) {
+    voxcpm2_context_t * ctx = voxcpm2_init();
+    if (!ctx) return 0;
+    auto * wrapper = new VoxCpm2Wrapper();
+    wrapper->ctx = ctx;
+    return reinterpret_cast<jlong>(wrapper);
+}
+
+JNIEXPORT void JNICALL
+Java_io_github_ultrapg_voicemobile_engine_VoiceEngineBridge_nativeVoxCpm2DestroyContext(
+    JNIEnv * /* env */,
+    jobject /* thiz */,
+    jlong ctx_ptr
+) {
+    auto * wrapper = reinterpret_cast<VoxCpm2Wrapper *>(ctx_ptr);
+    if (!wrapper) return;
+    if (wrapper->ctx) {
+        voxcpm2_free(wrapper->ctx);
+        wrapper->ctx = nullptr;
+    }
+    delete wrapper;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_io_github_ultrapg_voicemobile_engine_VoiceEngineBridge_nativeVoxCpm2LoadModel(
+    JNIEnv * env,
+    jobject /* thiz */,
+    jlong ctx_ptr,
+    jstring j_gguf_path,
+    jboolean encoder_only
+) {
+    auto * wrapper = reinterpret_cast<VoxCpm2Wrapper *>(ctx_ptr);
+    if (!wrapper || !wrapper->ctx) return JNI_FALSE;
+
+    const std::string path = jstring_to_utf8(env, j_gguf_path);
+    const int32_t ok = (encoder_only == JNI_TRUE)
+        ? voxcpm2_load_encoder_only(wrapper->ctx, path.c_str())
+        : voxcpm2_load_model(wrapper->ctx, path.c_str());
+
+    if (ok == 0) {
+        const char * err = voxcpm2_get_last_error(wrapper->ctx);
+        wrapper->last_error = err ? err : "Failed to load VoxCPM2 model";
+        JNI_LOGE("voxcpm2 load failed: %s", wrapper->last_error.c_str());
+        return JNI_FALSE;
+    }
+    wrapper->last_error.clear();
+    return JNI_TRUE;
+}
+
+JNIEXPORT jstring JNICALL
+Java_io_github_ultrapg_voicemobile_engine_VoiceEngineBridge_nativeVoxCpm2GetLastError(
+    JNIEnv * env,
+    jobject /* thiz */,
+    jlong ctx_ptr
+) {
+    auto * wrapper = reinterpret_cast<VoxCpm2Wrapper *>(ctx_ptr);
+    if (!wrapper) return env->NewStringUTF("VoxCPM2 context is null");
+    const char * ctx_err = wrapper->ctx ? voxcpm2_get_last_error(wrapper->ctx) : "";
+    const std::string err = !wrapper->last_error.empty()
+        ? wrapper->last_error
+        : (ctx_err ? std::string(ctx_err) : std::string());
+    return env->NewStringUTF(err.c_str());
+}
+
+JNIEXPORT jboolean JNICALL
+Java_io_github_ultrapg_voicemobile_engine_VoiceEngineBridge_nativeVoxCpm2ExtractProfile(
+    JNIEnv * env,
+    jobject /* thiz */,
+    jlong ctx_ptr,
+    jstring j_ref_wav_path,
+    jstring j_prompt_wav_path,
+    jstring j_prompt_text,
+    jstring j_out_profile_path
+) {
+    auto * wrapper = reinterpret_cast<VoxCpm2Wrapper *>(ctx_ptr);
+    if (!wrapper || !wrapper->ctx) return JNI_FALSE;
+
+    const std::string ref_wav = jstring_to_utf8(env, j_ref_wav_path);
+    const std::string prompt_wav = jstring_to_utf8(env, j_prompt_wav_path);
+    const std::string prompt_text = jstring_to_utf8(env, j_prompt_text);
+    const std::string out_path = jstring_to_utf8(env, j_out_profile_path);
+
+    const char * ref_c = ref_wav.empty() ? nullptr : ref_wav.c_str();
+    const char * prm_c = prompt_wav.empty() ? nullptr : prompt_wav.c_str();
+    const char * txt_c = prompt_text.empty() ? nullptr : prompt_text.c_str();
+
+    if (voxcpm2_extract_profile(wrapper->ctx, ref_c, prm_c, txt_c, out_path.c_str()) == 0) {
+        const char * err = voxcpm2_get_last_error(wrapper->ctx);
+        wrapper->last_error = err ? err : "Failed to extract VoxCPM2 voice profile";
+        return JNI_FALSE;
+    }
+    wrapper->last_error.clear();
+    return JNI_TRUE;
+}
+
+JNIEXPORT jfloatArray JNICALL
+Java_io_github_ultrapg_voicemobile_engine_VoiceEngineBridge_nativeVoxCpm2SynthesizeChunk(
+    JNIEnv * env,
+    jobject /* thiz */,
+    jlong ctx_ptr,
+    jstring j_text,
+    jstring j_style_prompt,
+    jstring j_ref_wav_path,
+    jstring j_prompt_wav_path,
+    jstring j_ref_text,
+    jstring j_profile_path,
+    jfloat cfg_scale,
+    jint diffusion_steps,
+    jfloat temperature,
+    jlong seed,
+    jboolean retry_badcase,
+    jint max_patches,
+    jboolean streaming,
+    jfloat stream_speed,
+    jobject callback_obj,
+    jlongArray stats_out
+) {
+    auto * wrapper = reinterpret_cast<VoxCpm2Wrapper *>(ctx_ptr);
+    if (!wrapper || !wrapper->ctx) return nullptr;
+
+    qwen3_tts::set_synthesis_cancelled(false);
+
+    const std::string text = jstring_to_utf8(env, j_text);
+    const std::string style_prompt = jstring_to_utf8(env, j_style_prompt);
+    const std::string ref_wav = jstring_to_utf8(env, j_ref_wav_path);
+    const std::string prompt_wav = jstring_to_utf8(env, j_prompt_wav_path);
+    const std::string ref_text = jstring_to_utf8(env, j_ref_text);
+    const std::string profile_path = jstring_to_utf8(env, j_profile_path);
+
+    const std::string styled_text = format_voxcpm2_styled_text(style_prompt, text);
+
+    const char * eff_ref = nullptr;
+    const char * eff_prompt = nullptr;
+    const char * eff_text = ref_text.empty() ? nullptr : ref_text.c_str();
+    const char * eff_profile = profile_path.empty() ? nullptr : profile_path.c_str();
+
+    if (!eff_profile) {
+        if (!ref_wav.empty()) {
+            eff_ref = ref_wav.c_str();
+        }
+        if (!prompt_wav.empty()) {
+            eff_prompt = prompt_wav.c_str();
+        } else if (!ref_wav.empty() && !ref_text.empty()) {
+            // Match voicecli Ultimate/Continuation cloning behavior when transcript is provided
+            eff_prompt = ref_wav.c_str();
+        }
+    }
+
+    jmethodID mid_on_progress = nullptr;
+    jmethodID mid_on_chunk = nullptr;
+    if (callback_obj != nullptr) {
+        jclass cb_cls = env->GetObjectClass(callback_obj);
+        if (cb_cls) {
+            mid_on_progress = env->GetMethodID(cb_cls, "onProgress", "(II)V");
+            mid_on_chunk = env->GetMethodID(cb_cls, "onAudioChunk", "([FI)Z");
+            env->DeleteLocalRef(cb_cls);
+        }
+    }
+
+    const bool use_streaming = (streaming == JNI_TRUE && mid_on_chunk != nullptr);
+    voicemobile::StreamingSpeedStretcher stream_stretcher(48000, (float) stream_speed);
+
+    VoxCpm2JniCallbackState cb_state;
+    cb_state.env = env;
+    cb_state.callback_obj = callback_obj;
+    cb_state.mid_on_progress = mid_on_progress;
+    cb_state.mid_on_chunk = mid_on_chunk;
+    cb_state.stretcher = use_streaming ? &stream_stretcher : nullptr;
+    cb_state.last_stream_sr = 48000;
+    cb_state.t_start_ms = steady_now_ms();
+    cb_state.t_ttfa_ms = -1;
+
+    voxcpm2_params_t params = voxcpm2_default_params();
+    params.n_threads = qwen3_tts::get_cpu_thread_count();
+    params.cfg_value = std::clamp((float) cfg_scale, 1.0f, 5.0f);
+    params.inference_timesteps = std::clamp((int32_t) diffusion_steps, 2, 50);
+    params.temperature = std::clamp((float) temperature, 0.05f, 2.5f);
+    params.seed = (int64_t) seed;
+    params.retry_badcase = (retry_badcase == JNI_TRUE) ? 1 : 0;
+    params.max_patches = std::clamp((int32_t) max_patches, 64, 4096);
+    params.streaming = use_streaming ? 1 : 0;
+
+    if (mid_on_progress) {
+        voxcpm2_set_phase_progress_callback(wrapper->ctx, on_voxcpm2_phase_progress, &cb_state);
+    } else {
+        voxcpm2_set_phase_progress_callback(wrapper->ctx, nullptr, nullptr);
+    }
+
+    voxcpm2_result_t result;
+    if (use_streaming) {
+        result = voxcpm2_synthesize_streaming(
+            wrapper->ctx,
+            styled_text.c_str(),
+            eff_ref,
+            eff_prompt,
+            eff_text,
+            eff_profile,
+            params,
+            on_voxcpm2_audio_chunk,
+            &cb_state
+        );
+    } else if (eff_profile) {
+        result = voxcpm2_synthesize_with_profile(
+            wrapper->ctx,
+            styled_text.c_str(),
+            eff_profile,
+            params
+        );
+    } else if (eff_ref || eff_prompt) {
+        result = voxcpm2_synthesize_clone(
+            wrapper->ctx,
+            styled_text.c_str(),
+            eff_ref,
+            eff_prompt,
+            eff_text,
+            params
+        );
+    } else {
+        result = voxcpm2_synthesize(
+            wrapper->ctx,
+            styled_text.c_str(),
+            params
+        );
+    }
+
+    voxcpm2_set_phase_progress_callback(wrapper->ctx, nullptr, nullptr);
+
+    if (use_streaming && result.success && !qwen3_tts::is_synthesis_cancelled() && !env->ExceptionCheck()) {
+        std::vector<float> tail_pcm;
+        stream_stretcher.flush(tail_pcm);
+        if (!tail_pcm.empty()) {
+            emit_voxcpm2_pcm_to_java(&cb_state, tail_pcm.data(), tail_pcm.size(), cb_state.last_stream_sr);
+        }
+    }
+
+    const int64_t sr_out = result.sample_rate > 0 ? result.sample_rate : 48000;
+    const int64_t ttfa_out = use_streaming
+        ? cb_state.t_ttfa_ms
+        : (result.t_prefill_ms + result.t_dit_ms);
+
+    if (stats_out && env->GetArrayLength(stats_out) >= 4) {
+        jlong buf[4] = {
+            (jlong) sr_out,
+            (jlong) result.t_total_ms,
+            (jlong) ttfa_out,
+            (jlong) (result.success ? 1 : 0)
+        };
+        env->SetLongArrayRegion(stats_out, 0, 4, buf);
+    }
+
+    if (!result.success || !result.audio || result.audio_len <= 0) {
+        const char * ctx_err = voxcpm2_get_last_error(wrapper->ctx);
+        wrapper->last_error = (result.error_msg && result.error_msg[0] != '\0')
+            ? std::string(result.error_msg)
+            : (ctx_err ? std::string(ctx_err) : std::string("VoxCPM2 synthesis failed"));
+        voxcpm2_free_result(result);
+        return nullptr;
+    }
+
+    wrapper->last_error.clear();
+    jfloatArray out_arr = env->NewFloatArray((jsize) result.audio_len);
+    if (!out_arr) {
+        wrapper->last_error = "Out of memory allocating 48 kHz audio array";
+        voxcpm2_free_result(result);
+        return nullptr;
+    }
+    env->SetFloatArrayRegion(out_arr, 0, (jsize) result.audio_len, result.audio);
+    voxcpm2_free_result(result);
+    return out_arr;
 }
 
 } // extern "C"

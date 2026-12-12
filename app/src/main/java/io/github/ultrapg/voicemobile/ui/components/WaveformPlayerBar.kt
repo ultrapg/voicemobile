@@ -73,7 +73,7 @@ fun WaveformPlayerBar(
                 Spacer(Modifier.width(12.dp))
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "Live 24 kHz Streaming Output",
+                        text = "Live ${playbackState.streamSampleRate / 1000} kHz Streaming Output",
                         style = MaterialTheme.typography.titleSmall,
                         color = MaterialTheme.colorScheme.onPrimaryContainer
                     )

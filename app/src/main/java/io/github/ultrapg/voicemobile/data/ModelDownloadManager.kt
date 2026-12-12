@@ -65,96 +65,126 @@ class ModelDownloadManager(private val context: Context) {
 
         val partFile = File(modelsDir, "$fileName.part")
         val spec = ModelsCatalog.specFor(fileName)
+        val urls = listOf(spec.downloadUrl, spec.fallbackDownloadUrl)
+            .filter { it.isNotBlank() }
+            .distinct()
 
         try {
-            val existingLen = if (partFile.exists()) partFile.length() else 0L
-            val conn = openRedirectingConnection(spec.downloadUrl, existingLen)
-            try {
-                val code = conn.responseCode
-                if (code == 416 && existingLen > 0L) {
-                    partFile.delete()
-                    error("Partial download invalidated (HTTP 416) — tap Fetch again")
+            var lastError: Throwable? = null
+            for ((idx, urlStr) in urls.withIndex()) {
+                val res = runCatching {
+                    downloadFromSingleUrl(fileName, urlStr, partFile, targetFile, spec, onProgressText)
                 }
-                val isResume = (code == HttpURLConnection.HTTP_PARTIAL && existingLen > 0L)
-                if (code !in 200..299) {
-                    error("HTTP $code downloading $fileName")
+                if (res.isSuccess) {
+                    return@withContext res
                 }
-
-                val contentLen = conn.contentLengthLong
-                val expectedExactBytes = when {
-                    isResume && contentLen > 0L -> existingLen + contentLen
-                    contentLen > 0L -> contentLen
-                    else -> -1L
-                }
-                val totalBytes = when {
-                    expectedExactBytes > 0L -> expectedExactBytes
-                    spec.approxSizeMb > 0 -> spec.approxSizeMb.toLong() * 1024L * 1024L
-                    else -> -1L
-                }
-
-                var written = if (isResume) existingLen else 0L
-                var lastTickMs = System.currentTimeMillis()
-                var lastTickBytes = written
-                var smoothedSpeed = 0L
-
-                updateProgress(fileName, written, totalBytes, 0L)
-
-                conn.inputStream.use { input ->
-                    FileOutputStream(partFile, isResume).use { output ->
-                        val buffer = ByteArray(128 * 1024)
-                        while (true) {
-                            currentCoroutineContext().ensureActive()
-                            val n = input.read(buffer)
-                            if (n < 0) break
-                            if (n == 0) continue
-                            output.write(buffer, 0, n)
-                            written += n
-
-                            val now = System.currentTimeMillis()
-                            val dt = now - lastTickMs
-                            if (dt >= 250L) {
-                                val instSpeed = ((written - lastTickBytes) * 1000L) / dt
-                                smoothedSpeed = if (smoothedSpeed == 0L) instSpeed else (smoothedSpeed * 3 + instSpeed) / 4
-                                lastTickMs = now
-                                lastTickBytes = written
-                                updateProgress(fileName, written, totalBytes, smoothedSpeed)
-                                val pct = if (totalBytes > 0L) "${(written * 100L / totalBytes)}%" else "${written / (1024 * 1024)} MB"
-                                onProgressText?.invoke("Downloading $fileName ($pct)")
-                            }
-                        }
-                        output.fd.sync()
-                    }
-                }
-
-                if (expectedExactBytes > 0L && partFile.length() != expectedExactBytes) {
-                    val gotMb = partFile.length() / (1024L * 1024L)
-                    val wantMb = expectedExactBytes / (1024L * 1024L)
-                    if (partFile.length() > expectedExactBytes) {
-                        partFile.delete()
-                    }
-                    error("Download incomplete ($gotMb / $wantMb MB) — tap Fetch to resume")
-                }
-
-                if (!ModelsCatalog.isValidGgufFile(partFile)) {
-                    partFile.delete()
-                    error("Downloaded file failed GGUF verification")
-                }
-
-                if (targetFile.exists()) targetFile.delete()
-                if (!partFile.renameTo(targetFile)) {
-                    partFile.copyTo(targetFile, overwrite = true)
+                val err = res.exceptionOrNull()
+                if (err is CancellationException) throw err
+                lastError = err
+                // Clean partial file when switching to fallback mirror so chunks from different URLs never mix
+                if (idx + 1 < urls.size) {
                     partFile.delete()
                 }
-                Result.success(targetFile)
-            } finally {
-                conn.disconnect()
             }
+            Result.failure(lastError ?: IllegalStateException("Download failed: $fileName"))
         } catch (ce: CancellationException) {
             throw ce
         } catch (t: Throwable) {
             Result.failure(t)
         } finally {
             _activeDownloads.update { it - fileName }
+        }
+    }
+
+    private suspend fun downloadFromSingleUrl(
+        fileName: String,
+        urlStr: String,
+        partFile: File,
+        targetFile: File,
+        spec: ModelFileSpec,
+        onProgressText: ((String) -> Unit)?
+    ): File {
+        val existingLen = if (partFile.exists()) partFile.length() else 0L
+        val conn = openRedirectingConnection(urlStr, existingLen)
+        try {
+            val code = conn.responseCode
+            if (code == 416 && existingLen > 0L) {
+                partFile.delete()
+                error("Partial download invalidated (HTTP 416) — tap Fetch again")
+            }
+            val isResume = (code == HttpURLConnection.HTTP_PARTIAL && existingLen > 0L)
+            if (code !in 200..299) {
+                error("HTTP $code downloading $fileName")
+            }
+
+            val contentLen = conn.contentLengthLong
+            val expectedExactBytes = when {
+                isResume && contentLen > 0L -> existingLen + contentLen
+                contentLen > 0L -> contentLen
+                else -> -1L
+            }
+            val totalBytes = when {
+                expectedExactBytes > 0L -> expectedExactBytes
+                spec.approxSizeMb > 0 -> spec.approxSizeMb.toLong() * 1024L * 1024L
+                else -> -1L
+            }
+
+            var written = if (isResume) existingLen else 0L
+            var lastTickMs = System.currentTimeMillis()
+            var lastTickBytes = written
+            var smoothedSpeed = 0L
+
+            updateProgress(fileName, written, totalBytes, 0L)
+
+            conn.inputStream.use { input ->
+                FileOutputStream(partFile, isResume).use { output ->
+                    val buffer = ByteArray(128 * 1024)
+                    while (true) {
+                        currentCoroutineContext().ensureActive()
+                        val n = input.read(buffer)
+                        if (n < 0) break
+                        if (n == 0) continue
+                        output.write(buffer, 0, n)
+                        written += n
+
+                        val now = System.currentTimeMillis()
+                        val dt = now - lastTickMs
+                        if (dt >= 250L) {
+                            val instSpeed = ((written - lastTickBytes) * 1000L) / dt
+                            smoothedSpeed = if (smoothedSpeed == 0L) instSpeed else (smoothedSpeed * 3 + instSpeed) / 4
+                            lastTickMs = now
+                            lastTickBytes = written
+                            updateProgress(fileName, written, totalBytes, smoothedSpeed)
+                            val pct = if (totalBytes > 0L) "${(written * 100L / totalBytes)}%" else "${written / (1024 * 1024)} MB"
+                            onProgressText?.invoke("Downloading $fileName ($pct)")
+                        }
+                    }
+                    output.fd.sync()
+                }
+            }
+
+            if (expectedExactBytes > 0L && partFile.length() != expectedExactBytes) {
+                val gotMb = partFile.length() / (1024L * 1024L)
+                val wantMb = expectedExactBytes / (1024L * 1024L)
+                if (partFile.length() > expectedExactBytes) {
+                    partFile.delete()
+                }
+                error("Download incomplete ($gotMb / $wantMb MB) — tap Fetch to resume")
+            }
+
+            if (!ModelsCatalog.isValidGgufFile(partFile)) {
+                partFile.delete()
+                error("Downloaded file failed GGUF verification")
+            }
+
+            if (targetFile.exists()) targetFile.delete()
+            if (!partFile.renameTo(targetFile)) {
+                partFile.copyTo(targetFile, overwrite = true)
+                partFile.delete()
+            }
+            return targetFile
+        } finally {
+            conn.disconnect()
         }
     }
 
@@ -210,7 +240,7 @@ class ModelDownloadManager(private val context: Context) {
                 instanceFollowRedirects = false
                 connectTimeout = 20_000
                 readTimeout = 30_000
-                setRequestProperty("User-Agent", "VoiceMobile/1.0 (Android; Qwen3-TTS)")
+                setRequestProperty("User-Agent", "VoiceMobile/1.3 (Android; Qwen3-TTS & VoxCPM2)")
                 if (resumeFromBytes > 0L) {
                     setRequestProperty("Range", "bytes=$resumeFromBytes-")
                 }
